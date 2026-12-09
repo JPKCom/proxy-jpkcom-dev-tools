@@ -119,7 +119,7 @@ above).
 Output:
 ```
 ╔══════════════════════════════════════════════════════════════════╗
-║              localproxy v1.4.0  —  ready                         ║
+║              localproxy v1.4.1  —  ready                         ║
 ╠══════════════════════════════════════════════════════════════════╣
 ║  Address  :  http://127.0.0.1:54321                              ║
 ║  Token    :  a3f8c2...                                           ║
@@ -352,7 +352,7 @@ localproxy-windows-amd64.exe --origin "https://www.jpkc.com" --port 8765 --token
   "license": "GPL-2.0-or-later",
   "repo": "https://github.com/JPKCom/proxy-jpkcom-dev-tools",
   "url": "https://www.jpkc.com/",
-  "version": "v1.4.0",
+  "version": "v1.4.1",
   "capabilities": ["follow", "diag", "inspect-get", "no-location", "error-type",
                    "target-auth", "allow-local", "token-file", "error-reason", "proof"],
   "localTargets": false,
@@ -1373,16 +1373,16 @@ Requires [Go 1.27+](https://go.dev/dl/). If Go is not yet installed:
 
 ```bash
 # Linux (amd64)
-wget https://go.dev/dl/go1.27.3.linux-amd64.tar.gz
-sudo tar -C /usr/local -xzf go1.27.3.linux-amd64.tar.gz
-rm go1.27.3.linux-amd64.tar.gz
+wget https://go.dev/dl/go1.27.5.linux-amd64.tar.gz
+sudo tar -C /usr/local -xzf go1.27.5.linux-amd64.tar.gz
+rm go1.27.5.linux-amd64.tar.gz
 echo 'export PATH=$PATH:/usr/local/go/bin' >> ~/.bashrc  # or ~/.zshrc
 source ~/.bashrc
 
 # macOS (Apple Silicon)
-wget https://go.dev/dl/go1.27.3.darwin-arm64.tar.gz
-sudo tar -C /usr/local -xzf go1.27.3.darwin-arm64.tar.gz
-rm go1.27.3.darwin-arm64.tar.gz
+wget https://go.dev/dl/go1.27.5.darwin-arm64.tar.gz
+sudo tar -C /usr/local -xzf go1.27.5.darwin-arm64.tar.gz
+rm go1.27.5.darwin-arm64.tar.gz
 echo 'export PATH=$PATH:/usr/local/go/bin' >> ~/.zshrc
 source ~/.zshrc
 
@@ -1531,6 +1531,45 @@ x/tools v0.51.0 or newer, a plain `go install` works again.
 ---
 
 ## Changelog
+
+### v1.4.1
+
+**Security release.** Toolchain-only: no changes to `main.go` or the tests, no
+client-side adjustments needed. Built with **Go 1.27.5** (2026-12-08), which
+includes the fixes of Go 1.27.4 (2026-11-10). Both are security releases with
+fixes to `net/http`, among others. Every earlier binary was built with Go 1.27.3
+or older — please update.
+
+**Go 1.27.4 — scanner finding.** `govulncheck` against the 1.27.3 standard
+library reports one advisory: **GO-2026-6859 / CVE-2026-97054**
+([go.dev/issue/82563](https://go.dev/issue/82563)). When the limit of
+`http.MaxBytesReader` is exceeded, an HTTP/1 server sets `Connection: close`
+without synchronisation, which can race with a handler writing a header and
+crash the server. The advisory lists almost the whole `net/http` API as
+affected symbols, so every program with an HTTP server or client matches. The
+proxy does not use `MaxBytesReader` or `MaxBytesHandler`, so the crash itself
+should not be reachable. The upgrade removes the finding either way. On 1.27.4
+and 1.27.5 the scan is clean.
+
+**Go 1.27.5 — `net/http` fixes.** The proxy is an HTTP client for arbitrary
+URLs, redirect targets included. The relevant fix limits the HTTP client's CPU
+use on very long internationalised host names: Punycode conversion used to run
+after the length checks
+([go.dev/issue/83034](https://go.dev/issue/83034)). Two more `net/http`
+security fixes in this release do not affect the proxy: HTTP/2 connection
+pooling through an HTTPS proxy (the proxy sets no upstream proxy) and the
+HTTP/2 server's handling of trailers (the proxy serves HTTP/1.1 on loopback).
+At release time `govulncheck` had no entry for the 1.27.5 fixes, so the upgrade
+follows the Go announcement, not a scanner finding.
+
+**Build & CI**
+
+- `go.mod` go directive bumped from `go 1.27.3` to `go 1.27.5`
+- CI pin stays `go-version: "1.27"` and resolves to 1.27.5 automatically
+- The staticcheck recipe (v0.8.1 against `golang.org/x/tools` v0.51.0) works
+  unchanged on 1.27.5
+- `gofmt`, `go vet`, `staticcheck`, `govulncheck`, `go test -race` and
+  cross-compilation for all release targets pass on Go 1.27.5
 
 ### v1.4.0
 

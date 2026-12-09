@@ -16,7 +16,7 @@ This proxy is the **"Expertenmodus"** companion for the **JPKCom Tools** project
 
 - **Language:** Go (no external dependencies — stdlib only)
 - **Entry point:** `main.go` (contains all logic). Since v1.4.0 two small platform files hold the OS-specific part of `--token-file`: `tokenfile_unix.go` (`//go:build unix`: `O_NOFOLLOW`, owner/mode checks) and `tokenfile_other.go` (`//go:build !unix`, in practice Windows: no permission check, banner warning outside the user profile)
-- **Go version:** 1.27 series — `go.mod` declares `go 1.27.3`; CI pin is `go-version: "1.27"` (auto-resolves to latest 1.27.x patch). Release builds since v1.2.4 use 1.27.3+ (security release, `crypto/x509` distrust). Building with 1.27 raises the macOS floor for the darwin binaries to **macOS 13 Ventura**.
+- **Go version:** 1.27 series — `go.mod` declares `go 1.27.5`; CI pin is `go-version: "1.27"` (auto-resolves to latest 1.27.x patch). Release builds since v1.2.4 use 1.27.3+ (security release, `crypto/x509` distrust), since v1.4.1 1.27.5+ (security releases 1.27.4/1.27.5, `net/http`). Building with 1.27 raises the macOS floor for the darwin binaries to **macOS 13 Ventura**.
 - **Module:** `github.com/jpk/localproxy` (`go.mod`)
 
 ## Build & Run
