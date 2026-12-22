@@ -407,6 +407,26 @@ func loadOrCreateToken(path string) (token string, created bool, err error) {
 	return token, true, nil
 }
 
+// underWindowsFolder reports whether path lies below one of the folders bases,
+// by the rules of Windows paths: "\" separates, case does not matter. Both must
+// be cleaned already (filepath.Clean on Windows); empty bases are skipped. It
+// is the logic behind tokenPathWarning on Windows, kept here so that it is
+// tested on every platform.
+func underWindowsFolder(path string, bases ...string) bool {
+	for _, base := range bases {
+		if base == "" {
+			continue
+		}
+		if !strings.HasSuffix(base, `\`) {
+			base += `\`
+		}
+		if len(path) > len(base) && strings.EqualFold(path[:len(base)], base) {
+			return true
+		}
+	}
+	return false
+}
+
 // readTokenFile opens path with the platform checks (openTokenFile,
 // checkTokenFileInfo) and returns the token it holds. A missing file comes
 // back as an error matching fs.ErrNotExist.
@@ -5873,6 +5893,79 @@ func (c *dnsTCPConn) Read(b []byte) (int, error) {
 }
 
 // -----------------------------------------------------------------------
+// Local server
+// -----------------------------------------------------------------------
+
+// listenLocal opens the proxy's listener, on the loopback interface only. Port
+// 0 picks a free port, so the real one has to be read off the listener.
+func listenLocal(port int) (listener net.Listener, actualPort int, err error) {
+	listener, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return nil, 0, err
+	}
+	return listener, listener.Addr().(*net.TCPAddr).Port, nil
+}
+
+// newLocalServer registers the routes and returns the server for them.
+func newLocalServer(cfg *config, client *http.Client) *http.Server {
+	mux := http.NewServeMux()
+	mux.Handle("/proxy", proxyHandler(cfg, client))
+	mux.Handle("/inspect", inspectHandler(cfg, client))
+	mux.Handle("/page", pageHandler(cfg, client))
+
+	// No token needed, but CORS for the browser.
+	mux.Handle("/ping", pingHandler(cfg))
+	mux.Handle("/version", versionHandler(cfg))
+
+	return &http.Server{
+		// Every route sits behind the Host check, including /ping and /version.
+		Handler:           localhostOnly(cfg, mux),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+}
+
+// shutdownLimit is how long a stopping proxy waits for its connections. A
+// browser may hold one open that never carried a request, and net/http counts
+// that as busy for its first five seconds.
+const shutdownLimit = 3 * time.Second
+
+// serveUntilSignal serves on listener until quit delivers a signal, then shuts
+// down and returns nil; at most limit later every connection is closed. Any
+// other end of the server is returned as an error.
+//
+// The first signal cancels the context every request derives from, so running
+// upstream requests end at once instead of holding up the exit. It also ends
+// the delivery to quit: a second Ctrl+C gets the default treatment and kills
+// the process.
+func serveUntilSignal(server *http.Server, listener net.Listener, quit chan os.Signal, limit time.Duration) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server.BaseContext = func(net.Listener) context.Context { return ctx }
+
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	select {
+	case err := <-served:
+		return err
+	case <-quit:
+	}
+	signal.Stop(quit)
+	fmt.Println("\nShutting down…")
+	cancel()
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), limit)
+	defer shutdownCancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		if !errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("warn: shutdown error: %v", err)
+		}
+		_ = server.Close()
+	}
+	return nil
+}
+
+// -----------------------------------------------------------------------
 // Entry point
 // -----------------------------------------------------------------------
 
@@ -5961,30 +6054,17 @@ func main() {
 	httpClient := newUpstreamClient(cfg)
 
 	// ---- Create listener on localhost only -------------------------------
-	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", cfg.port))
+	listener, actualPort, err := listenLocal(cfg.port)
 	if err != nil {
 		log.Fatalf("fatal: could not bind to port %d: %v", cfg.port, err)
 	}
-	// Retrieve the actual port (relevant when port 0 was requested).
-	actualPort := listener.Addr().(*net.TCPAddr).Port
+	// The real port when port 0 was requested; the own-port block needs it.
 	cfg.port = actualPort
+	server := newLocalServer(cfg, httpClient)
 
-	// ---- Register routes -------------------------------------------------
-	mux := http.NewServeMux()
-	mux.Handle("/proxy", proxyHandler(cfg, httpClient))
-	mux.Handle("/inspect", inspectHandler(cfg, httpClient))
-	mux.Handle("/page", pageHandler(cfg, httpClient))
-
-	// No token needed, but CORS for the browser.
-	mux.Handle("/ping", pingHandler(cfg))
-	mux.Handle("/version", versionHandler(cfg))
-
-	server := &http.Server{
-		// Every route sits behind the Host check, including /ping and /version.
-		Handler:           localhostOnly(cfg, mux),
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
+	// Before the banner, which already offers Ctrl+C.
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
 
 	// ---- Print startup information ---------------------------------------
 	for _, line := range bannerLines(bannerInfo{
@@ -6002,24 +6082,9 @@ func main() {
 		fmt.Println(line)
 	}
 
-	// ---- Graceful shutdown -----------------------------------------------
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
-
-	go func() {
-		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("fatal: server error: %v", err)
-		}
-	}()
-
-	<-quit
-	fmt.Println("\nShutting down…")
-
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer shutdownCancel()
-
-	if err := server.Shutdown(shutdownCtx); err != nil {
-		log.Printf("warn: shutdown error: %v", err)
+	// ---- Serve until Ctrl+C ----------------------------------------------
+	if err := serveUntilSignal(server, listener, quit, shutdownLimit); err != nil {
+		log.Fatalf("fatal: server error: %v", err)
 	}
 	fmt.Println("Bye.")
 }

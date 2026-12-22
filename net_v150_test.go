@@ -6,18 +6,26 @@ package main
 // loopback only — no real DNS, no internet.
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -804,3 +812,397 @@ func TestLogSanitizer(t *testing.T) {
 type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("closed") }
+
+// -----------------------------------------------------------------------
+// main: listener, wiring, client disconnect, shutdown (F49, F50)
+// -----------------------------------------------------------------------
+
+// mainProc is main() running in a subprocess (TestCompat13_MainHelper).
+type mainProc struct {
+	addr, token string
+	cmd         *exec.Cmd
+	out         *lockedBuffer // stdout and stderr
+	exited      chan struct{} // closed after Wait
+}
+
+// startMainProc starts main() with args and waits for its banner. The process
+// is killed when the test ends.
+func startMainProc(t *testing.T, args ...string) *mainProc {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("subprocess test")
+	}
+	enc, _ := json.Marshal(args)
+	p := &mainProc{out: &lockedBuffer{}, exited: make(chan struct{})}
+	p.cmd = exec.Command(os.Args[0], "-test.run=^TestCompat13_MainHelper$", "-test.count=1")
+	p.cmd.Env = append(os.Environ(), compat13MainEnv+"="+string(enc))
+	p.cmd.Stdout, p.cmd.Stderr = p.out, p.out
+	if err := p.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = p.cmd.Wait(); close(p.exited) }()
+	t.Cleanup(func() { _ = p.cmd.Process.Kill(); <-p.exited })
+
+	waitFor(t, "the banner", func() bool { return strings.Contains(p.out.String(), "Press Ctrl+C to stop.") })
+	banner := p.out.String()
+	field := func(re string) string {
+		m := regexp.MustCompile(re).FindStringSubmatch(banner)
+		if m == nil {
+			t.Fatalf("banner without %s:\n%s", re, banner)
+		}
+		return m[1]
+	}
+	p.addr = field(`Address\s+:\s+http://(\S+)`)
+	p.token = field(`Token\s+:\s+([0-9a-f]{48})`)
+	return p
+}
+
+// get sends a request with the token and returns the body.
+func (p *mainProc) get(t *testing.T, path string) string {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, "http://"+p.addr+path, nil)
+	req.Header.Set("X-Proxy-Token", p.token)
+	client := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("%s: %v\n%s", path, err, p.out.String())
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	return string(body)
+}
+
+// waitFor polls cond for up to 20 seconds.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for end := time.Now().Add(20 * time.Second); !cond(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("no %s within 20 seconds", what)
+		}
+	}
+}
+
+func TestListenLocal_LoopbackOnly(t *testing.T) {
+	ln, port, err := listenLocal(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	a := ln.Addr().(*net.TCPAddr)
+	if !a.IP.Equal(net.IPv4(127, 0, 0, 1)) || a.Port != port || port == 0 {
+		t.Errorf("listening on %v, port %d; want 127.0.0.1 and the real port", a, port)
+	}
+	if ln2, _, err := listenLocal(port); err == nil {
+		ln2.Close()
+		t.Error("the same port could be opened twice")
+	}
+}
+
+func TestNewLocalServer_Limits(t *testing.T) {
+	s := newLocalServer(newTestConfig(), http.DefaultClient)
+	if s.ReadHeaderTimeout <= 0 || s.ReadHeaderTimeout > 30*time.Second || s.IdleTimeout <= 0 {
+		t.Errorf("ReadHeaderTimeout %v, IdleTimeout %v", s.ReadHeaderTimeout, s.IdleTimeout)
+	}
+}
+
+// TestMain_Wiring checks in the real main() what no handler test can see: the
+// bind address, that the flag values arrive, the own-port block after a random
+// port, and the sanitised log.
+func TestMain_Wiring(t *testing.T) {
+	stub := newDNSStub(t)
+	p := startMainProc(t, "--timeout", "7", "--max-mb", "3", "--dns", stub.addr, "--origin", "")
+
+	_, port, _ := net.SplitHostPort(p.addr)
+	// 127.0.0.2 reaches a listener on 0.0.0.0 (on Linux), not one on 127.0.0.1.
+	if c, err := net.DialTimeout("tcp", "127.0.0.2:"+port, time.Second); err == nil {
+		c.Close()
+		t.Error("the proxy also listens on 127.0.0.2")
+	}
+	if !strings.Contains(p.out.String(), "EVERY website") {
+		t.Errorf("no warning for the empty --origin:\n%s", p.out.String())
+	}
+
+	var v versionResponse
+	if err := json.Unmarshal([]byte(p.get(t, "/version")), &v); err != nil {
+		t.Fatal(err)
+	}
+	if v.Limits.TimeoutSeconds != 7 || v.Limits.MaxBytes != 3<<20 {
+		t.Errorf("limits %+v, want 7 seconds and 3 MB", v.Limits)
+	}
+
+	// cfg.port must be the real port: only then is the own port always_blocked.
+	if body := p.get(t, "/inspect?url="+url.QueryEscape("http://127.0.0.1:"+port+"/")); !strings.Contains(body, reasonAlwaysBlocked) {
+		t.Errorf("own port: %s", body)
+	}
+
+	// --dns: the stub is asked, and its answer (127.0.0.1) is refused.
+	if body := p.get(t, "/inspect?url="+url.QueryEscape("http://site.example/")); !strings.Contains(body, "blocked_target") {
+		t.Errorf("name resolved by the stub: %s", body)
+	}
+	if stub.udp.Load() == 0 {
+		t.Error("the --dns server was never asked")
+	}
+
+	// An upstream error whose text carries a C1 control from the host name.
+	stub.rcode.Store(3)
+	if body := p.get(t, "/inspect?url="+url.QueryEscape("http://x\u009b2J.example/")); !strings.Contains(body, "dns_error") {
+		t.Errorf("unknown name: %s", body)
+	}
+	waitFor(t, "log line", func() bool { return strings.Contains(p.out.String(), "inspect upstream error") })
+	if out := p.out.String(); strings.Contains(out, "\u009b") || !strings.Contains(out, `x\u009b2J.example`) {
+		t.Errorf("log not sanitised: %q", out)
+	}
+}
+
+// TestPrecheck_LookupIsBounded: the pre-check runs outside the request's own
+// timeout and needs its own limit.
+func TestPrecheck_LookupIsBounded(t *testing.T) {
+	cfg := newTestConfig()
+	cfg.requestTimeout = time.Hour
+	var left time.Duration
+	cfg.lookupIP = func(ctx context.Context, _ string) ([]net.IPAddr, error) {
+		if d, ok := ctx.Deadline(); ok {
+			left = time.Until(d)
+		}
+		return nil, errors.New("no answer")
+	}
+	if blocked, _ := cfg.precheckHost(context.Background(), "site.example", "443", false); blocked {
+		t.Error("failed lookup blocks the target")
+	}
+	if left <= 0 || left > 5*time.Second {
+		t.Errorf("lookup limited to %v, want at most 5s", left)
+	}
+}
+
+// TestClientDisconnect_EndsUpstream: when the browser goes away, the request
+// to the target ends too — on every endpoint, in every phase.
+func TestClientDisconnect_EndsUpstream(t *testing.T) {
+	for _, tc := range []struct {
+		name, path string
+		hang       string // the method that hangs
+		streaming  bool   // hang after the first part of the body
+	}{
+		{"proxy waiting", "/proxy?", http.MethodGet, false},
+		{"proxy streaming", "/proxy?", http.MethodGet, true},
+		{"proxy follow", "/proxy?follow=1&", http.MethodGet, false},
+		{"inspect HEAD", "/inspect?", http.MethodHead, false},
+		{"inspect GET", "/inspect?get=1&", http.MethodGet, false},
+		{"inspect body", "/inspect?body=1&", http.MethodGet, true},
+		{"page chain", "/page?", http.MethodHead, false},
+		{"page final GET", "/page?", http.MethodGet, false},
+		{"page body", "/page?", http.MethodGet, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reached, ended := make(chan struct{}, 1), make(chan struct{}, 1)
+			release := make(chan struct{})
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != tc.hang {
+					return
+				}
+				if tc.streaming {
+					_, _ = w.Write(bytes.Repeat([]byte("x"), 64<<10))
+					w.(http.Flusher).Flush()
+				}
+				reached <- struct{}{}
+				select {
+				case <-r.Context().Done():
+					ended <- struct{}{}
+				case <-release:
+				}
+			}))
+			defer target.Close()
+			defer close(release)
+
+			cfg := testCfg(t, nil)
+			cfg.requestTimeout = time.Minute // never the reason it ends
+			srv := newLocalServer(cfg, newUpstreamClient(cfg))
+			front := httptest.NewServer(srv.Handler)
+			defer front.Close()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, front.URL+tc.path+"url="+url.QueryEscape(target.URL+"/"), nil)
+			req.Header.Set("X-Proxy-Token", cfg.sessionToken)
+			go func() {
+				if res, err := http.DefaultClient.Do(req); err == nil {
+					_, _ = io.Copy(io.Discard, res.Body)
+					res.Body.Close()
+				}
+			}()
+			select {
+			case <-reached:
+			case <-time.After(20 * time.Second):
+				t.Fatal("the request never reached the target")
+			}
+			cancel()
+			select {
+			case <-ended:
+			case <-time.After(10 * time.Second):
+				t.Error("the upstream request runs on after the client went away")
+			}
+		})
+	}
+}
+
+// startServe runs serveUntilSignal for handler and returns the address, the
+// signal channel and the channel with its result.
+func startServe(t *testing.T, handler http.Handler, limit time.Duration) (addr string, quit chan os.Signal, done chan error) {
+	t.Helper()
+	ln, _, err := listenLocal(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quit, done = make(chan os.Signal, 1), make(chan error, 1)
+	server := &http.Server{Handler: handler}
+	t.Cleanup(func() { server.Close() })
+	go func() { done <- serveUntilSignal(server, ln, quit, limit) }()
+	return ln.Addr().String(), quit, done
+}
+
+func TestServe_ShutdownCancelsRequests(t *testing.T) {
+	reached := make(chan struct{})
+	addr, quit, done := startServe(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(reached)
+		<-r.Context().Done()
+	}), time.Minute)
+	go func() {
+		if res, err := http.Get("http://" + addr); err == nil {
+			res.Body.Close()
+		}
+	}()
+	<-reached
+	quit <- os.Interrupt
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("shutdown waits for the running request")
+	}
+}
+
+// TestServe_ShutdownClosesOpenConnections: a connection without a request (a
+// browser's preconnect) and a handler that ignores the context hold the
+// shutdown up for limit only, and are closed then.
+func TestServe_ShutdownClosesOpenConnections(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	addr, quit, done := startServe(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		<-release
+	}), 100*time.Millisecond)
+	idle, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idle.Close()
+	busy, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	_, _ = busy.Write([]byte("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+	time.Sleep(50 * time.Millisecond) // both accepted
+	quit <- os.Interrupt
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(4 * time.Second): // net/http itself would need 5
+		t.Fatal("shutdown waits for the open connections")
+	}
+	for name, c := range map[string]net.Conn{"idle": idle, "busy": busy} {
+		_ = c.SetReadDeadline(time.Now().Add(4 * time.Second))
+		var ne net.Error
+		if _, err := c.Read(make([]byte, 1)); err == nil || errors.As(err, &ne) && ne.Timeout() {
+			t.Errorf("%s connection still open after the shutdown (%v)", name, err)
+		}
+	}
+}
+
+func TestServe_ErrorIsReturned(t *testing.T) {
+	ln, _, err := listenLocal(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.Close()
+	if err := serveUntilSignal(&http.Server{}, ln, make(chan os.Signal, 1), time.Second); err == nil {
+		t.Error("serving on a closed listener returned no error")
+	}
+}
+
+// TestMain_Interrupt sends real signals to main().
+func TestMain_Interrupt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no os.Interrupt for another process on Windows")
+	}
+	exits := func(p *mainProc) {
+		t.Helper()
+		select {
+		case <-p.exited:
+		case <-time.After(20 * time.Second):
+			t.Fatalf("still running:\n%s", p.out.String())
+		}
+	}
+
+	t.Run("one signal", func(t *testing.T) {
+		for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
+			p := startMainProc(t)
+			_ = p.cmd.Process.Signal(sig)
+			exits(p)
+			if code := p.cmd.ProcessState.ExitCode(); code != 0 || !strings.Contains(p.out.String(), "Bye.") {
+				t.Errorf("%v: exit code %d:\n%s", sig, code, p.out.String())
+			}
+		}
+	})
+	t.Run("second signal kills", func(t *testing.T) {
+		p := startMainProc(t)
+		// Holds the shutdown up for shutdownLimit.
+		c, err := net.Dial("tcp", p.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		p.get(t, "/ping") // served after c was accepted
+		_ = p.cmd.Process.Signal(os.Interrupt)
+		waitFor(t, "shutdown message", func() bool { return strings.Contains(p.out.String(), "Shutting down") })
+		_ = p.cmd.Process.Signal(os.Interrupt)
+		exits(p)
+		if code := p.cmd.ProcessState.ExitCode(); code == 0 || strings.Contains(p.out.String(), "Bye.") {
+			t.Errorf("exit code %d, want the process killed by the second signal:\n%s", code, p.out.String())
+		}
+	})
+}
+
+// -----------------------------------------------------------------------
+// Token file path on Windows (F55)
+// -----------------------------------------------------------------------
+
+func TestUnderWindowsFolder(t *testing.T) {
+	const local, home = `C:\Users\Jean Pierre\AppData\Local`, `C:\Users\Jean Pierre`
+	for path, want := range map[string]bool{
+		local + `\localproxy\token`:              true,
+		`c:\users\jean pierre\appdata\local\t`:   true,
+		home + `\token`:                          true,
+		`C:\Users\Public\token`:                  false,
+		`C:\Users\Jean Pierre2\token`:            false, // prefix without separator
+		`D:\Users\Jean Pierre\token`:             false,
+		home:                                     false, // the folder itself
+		home + `\`:                               false,
+		`C:\token`:                               false,
+		`\\server\share\Users\Jean Pierre\token`: false,
+		``:                                       false,
+	} {
+		if got := underWindowsFolder(path, local, home); got != want {
+			t.Errorf("%s: %v, want %v", path, got, want)
+		}
+	}
+	if !underWindowsFolder(`C:\token`, `C:\`) {
+		t.Error("a base with a trailing backslash is not recognised")
+	}
+	if underWindowsFolder(`\token`, "", "") || underWindowsFolder(`C:\x`) {
+		t.Error("an unset variable counts as a folder")
+	}
+}
