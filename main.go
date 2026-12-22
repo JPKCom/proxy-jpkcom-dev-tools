@@ -22,6 +22,7 @@ import (
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/md5"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
@@ -1155,6 +1156,9 @@ func classifyUpstreamError(err error) (code string, message string) {
 	// checking that wrapper first would make them unreachable.
 	var unknownAuthErr x509.UnknownAuthorityError
 	if errors.As(err, &unknownAuthErr) {
+		if weakSignatureHint(unknownAuthErr) {
+			return "tls_error", "TLS certificate uses an insecure signature algorithm"
+		}
 		return "tls_error", "TLS certificate signed by unknown authority"
 	}
 	var certInvalidErr x509.CertificateInvalidError
@@ -1179,6 +1183,13 @@ func classifyUpstreamError(err error) (code string, message string) {
 		return "tls_error", "upstream did not respond with TLS"
 	}
 
+	// The peer dropped the connection in the middle of the handshake instead of
+	// sending an alert (see connTrace.refineError).
+	var aborted *handshakeAbortError
+	if errors.As(err, &aborted) {
+		return "tls_error", "TLS handshake failed"
+	}
+
 	// Connection refused / unreachable — but not every *net.OpError is a socket
 	// failure. crypto/tls reports handshake alerts (protocol version, cipher
 	// suite, certificate_required, …) as an *net.OpError with Op "remote error"
@@ -1189,6 +1200,9 @@ func classifyUpstreamError(err error) (code string, message string) {
 	if errors.As(err, &opErr) {
 		if opErr.Op == "remote error" || opErr.Op == "local error" {
 			return "tls_error", "TLS handshake failed"
+		}
+		if connectionInterrupted(opErr) {
+			return "connection_error", "connection to upstream host was interrupted"
 		}
 		return "connection_error", "could not connect to upstream host"
 	}
@@ -1206,6 +1220,21 @@ func classifyUpstreamError(err error) (code string, message string) {
 
 	return "upstream_error", "upstream request failed"
 }
+
+// connectionInterrupted reports whether a socket error happened on a connection
+// that had already been made: reading and writing need one, dialling does not.
+func connectionInterrupted(err *net.OpError) bool {
+	return err.Op == "read" || err.Op == "write"
+}
+
+// handshakeAbortError marks an error as a TLS handshake that started and then
+// died with the connection — closed or reset by the peer, without an alert.
+// The error itself (a bare EOF, a failed read) cannot be told from the same
+// failure after the handshake; only connTrace knows.
+type handshakeAbortError struct{ err error }
+
+func (e *handshakeAbortError) Error() string { return e.err.Error() + " (during the TLS handshake)" }
+func (e *handshakeAbortError) Unwrap() error { return e.err }
 
 // isTimeout reports whether err stems from a deadline: an expired context or a
 // net.Error that says so itself.
@@ -1262,6 +1291,10 @@ func proxyErrorType(code string, err error) string {
 	case "dns_error":
 		return "Could not resolve host"
 	case "connection_error":
+		var opErr *net.OpError
+		if errors.As(err, &opErr) && connectionInterrupted(opErr) {
+			return "Connection interrupted"
+		}
 		return "Could not connect to host"
 	case "timeout":
 		return "Connection timeout"
@@ -1299,14 +1332,59 @@ func leafError(err error) error {
 // connTrace captures connection-level metadata via httptrace hooks.
 type connTrace struct {
 	mu           sync.Mutex
+	dial         connPhases           // the dial made for this request, so far
+	dialStarts   map[string]time.Time // running dials by address, see ConnectDone
+	used         *connPhases          // dial as it was when the request got its connection; nil until then
+	tlsErr       error                // why the TLS handshake failed
+	gotFirstByte time.Time
+	remoteAddr   string // "ip:port" from ConnectDone, then GotConn
+}
+
+// connPhases holds the start and end of the phases of one dial.
+type connPhases struct {
 	dnsStart     time.Time
 	dnsDone      time.Time
 	connectStart time.Time
 	connectDone  time.Time
 	tlsStart     time.Time
 	tlsDone      time.Time
-	gotFirstByte time.Time
-	remoteAddr   string // "ip:port" from ConnectDone
+}
+
+// phases returns what to report: the dial up to the moment the request got its
+// connection, or the dial so far when it never got one. Parallel requests to
+// one HTTP/2 host may share a connection; a request that was handed one before
+// its own dial finished reports 0 for the phases it did not go through.
+func (ct *connTrace) phases() connPhases {
+	if ct.used != nil {
+		return *ct.used
+	}
+	return ct.dial
+}
+
+// refineError marks err as a handshakeAbortError when the trace shows that it
+// ended the TLS handshake and that the peer simply dropped the connection.
+// Legacy servers and middleboxes do that to a ClientHello they do not like.
+// Everything else — timeouts, a cancelled request, a refused or blocked dial,
+// alerts, certificate errors, a failure after the handshake — is unchanged.
+func (ct *connTrace) refineError(ctx context.Context, err error) error {
+	if err == nil || ctx.Err() != nil || isTimeout(err) {
+		return err
+	}
+	ct.mu.Lock()
+	tlsErr := ct.tlsErr
+	if ct.used != nil {
+		tlsErr = nil // the request got a connection; its own dial is irrelevant
+	}
+	ct.mu.Unlock()
+	if tlsErr == nil || !errors.Is(err, tlsErr) {
+		return err
+	}
+	var opErr *net.OpError
+	if errors.Is(tlsErr, io.EOF) || errors.Is(tlsErr, io.ErrUnexpectedEOF) ||
+		(errors.As(tlsErr, &opErr) && connectionInterrupted(opErr)) {
+		return &handshakeAbortError{err}
+	}
+	return err
 }
 
 // attach returns a context instrumented with httptrace hooks that populate ct.
@@ -1314,41 +1392,68 @@ func (ct *connTrace) attach(ctx context.Context) context.Context {
 	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		DNSStart: func(_ httptrace.DNSStartInfo) {
 			ct.mu.Lock()
-			ct.dnsStart = time.Now()
+			ct.dial.dnsStart = time.Now()
 			ct.mu.Unlock()
 		},
 		DNSDone: func(_ httptrace.DNSDoneInfo) {
 			ct.mu.Lock()
-			ct.dnsDone = time.Now()
+			ct.dial.dnsDone = time.Now()
 			ct.mu.Unlock()
 		},
-		ConnectStart: func(_, _ string) {
+		// Happy Eyeballs races several dials, so each address keeps its own
+		// start time.
+		ConnectStart: func(_, addr string) {
 			ct.mu.Lock()
-			ct.connectStart = time.Now()
+			if ct.dialStarts == nil {
+				ct.dialStarts = make(map[string]time.Time)
+			}
+			ct.dialStarts[addr] = time.Now()
 			ct.mu.Unlock()
 		},
-		// Only a successful connect counts. With Happy Eyeballs several dials
-		// race, and a losing racer's late, failed ConnectDone would otherwise
-		// overwrite the winner — reporting an IP (and a probe target) that
-		// never served the response.
+		// The first successful connect of a race counts. A losing racer's late
+		// ConnectDone — failed or not — would otherwise overwrite the winner,
+		// reporting an IP (and a probe target) that never served the response.
+		// Forgetting the running dials here makes it recognisable, while a
+		// later dial for the same request registers itself anew.
 		ConnectDone: func(_, addr string, err error) {
 			if err != nil {
 				return
 			}
 			ct.mu.Lock()
-			ct.connectDone = time.Now()
-			ct.remoteAddr = addr
-			ct.mu.Unlock()
+			defer ct.mu.Unlock()
+			start, running := ct.dialStarts[addr]
+			if !running && ct.remoteAddr != "" {
+				return
+			}
+			ct.dialStarts = nil
+			ct.dial.connectStart, ct.dial.connectDone = start, time.Now()
+			if ct.used == nil {
+				ct.remoteAddr = addr
+			}
 		},
 		TLSHandshakeStart: func() {
 			ct.mu.Lock()
-			ct.tlsStart = time.Now()
+			ct.dial.tlsStart, ct.dial.tlsDone, ct.tlsErr = time.Now(), time.Time{}, nil
 			ct.mu.Unlock()
 		},
-		TLSHandshakeDone: func(_ tls.ConnectionState, _ error) {
+		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
 			ct.mu.Lock()
-			ct.tlsDone = time.Now()
+			ct.dial.tlsDone, ct.tlsErr = time.Now(), err
 			ct.mu.Unlock()
+		},
+		// The connection the request really uses. It has the last word on the
+		// address, but does not replace ConnectDone: it is not reached when the
+		// TLS handshake fails, and the diagnostic probe needs the IP then.
+		GotConn: func(info httptrace.GotConnInfo) {
+			ct.mu.Lock()
+			defer ct.mu.Unlock()
+			used := ct.dial
+			ct.used = &used
+			if info.Conn != nil {
+				if addr := info.Conn.RemoteAddr(); addr != nil {
+					ct.remoteAddr = addr.String()
+				}
+			}
 		},
 		GotFirstResponseByte: func() {
 			ct.mu.Lock()
@@ -1363,20 +1468,21 @@ func (ct *connTrace) attach(ctx context.Context) context.Context {
 func (ct *connTrace) timingHeader(requestStart time.Time) string {
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
+	p := ct.phases()
 
 	ms := func(d time.Duration) int64 {
 		return int64(math.Round(float64(d.Microseconds()) / 1000.0))
 	}
 
 	var dns, tcp, ssl, ttfb int64
-	if !ct.dnsStart.IsZero() && !ct.dnsDone.IsZero() {
-		dns = ms(ct.dnsDone.Sub(ct.dnsStart))
+	if !p.dnsStart.IsZero() && !p.dnsDone.IsZero() {
+		dns = ms(p.dnsDone.Sub(p.dnsStart))
 	}
-	if !ct.connectStart.IsZero() && !ct.connectDone.IsZero() {
-		tcp = ms(ct.connectDone.Sub(ct.connectStart))
+	if !p.connectStart.IsZero() && !p.connectDone.IsZero() {
+		tcp = ms(p.connectDone.Sub(p.connectStart))
 	}
-	if !ct.tlsStart.IsZero() && !ct.tlsDone.IsZero() {
-		ssl = ms(ct.tlsDone.Sub(ct.tlsStart))
+	if !p.tlsStart.IsZero() && !p.tlsDone.IsZero() {
+		ssl = ms(p.tlsDone.Sub(p.tlsStart))
 	}
 	total := ms(time.Since(requestStart))
 	if !ct.gotFirstByte.IsZero() {
@@ -1390,24 +1496,25 @@ func (ct *connTrace) timingHeader(requestStart time.Time) string {
 func (ct *connTrace) timingMap(requestStart time.Time) map[string]float64 {
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
+	p := ct.phases()
 
 	msf := func(d time.Duration) float64 {
 		return math.Round(float64(d.Microseconds())/100.0) / 10.0
 	}
 
 	m := make(map[string]float64)
-	if !ct.dnsStart.IsZero() && !ct.dnsDone.IsZero() {
-		m["dnsLookup"] = msf(ct.dnsDone.Sub(ct.dnsStart))
+	if !p.dnsStart.IsZero() && !p.dnsDone.IsZero() {
+		m["dnsLookup"] = msf(p.dnsDone.Sub(p.dnsStart))
 	} else {
 		m["dnsLookup"] = 0
 	}
-	if !ct.connectStart.IsZero() && !ct.connectDone.IsZero() {
-		m["tcpConnect"] = msf(ct.connectDone.Sub(ct.connectStart))
+	if !p.connectStart.IsZero() && !p.connectDone.IsZero() {
+		m["tcpConnect"] = msf(p.connectDone.Sub(p.connectStart))
 	} else {
 		m["tcpConnect"] = 0
 	}
-	if !ct.tlsStart.IsZero() && !ct.tlsDone.IsZero() {
-		m["sslHandshake"] = msf(ct.tlsDone.Sub(ct.tlsStart))
+	if !p.tlsStart.IsZero() && !p.tlsDone.IsZero() {
+		m["sslHandshake"] = msf(p.tlsDone.Sub(p.tlsStart))
 	} else {
 		m["sslHandshake"] = 0
 	}
@@ -1420,7 +1527,8 @@ func (ct *connTrace) timingMap(requestStart time.Time) map[string]float64 {
 	return m
 }
 
-// remoteIP extracts just the IP from the captured "ip:port" address.
+// remoteIP returns the IP of the connection the request used, or — when it
+// never got one — of the last one that was made. "" when none was.
 func (ct *connTrace) remoteIP() string {
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
@@ -1901,7 +2009,7 @@ type chainLink struct {
 
 	Position           int      `json:"position"`       // 1-based, server order
 	Label              string   `json:"label"`          // "Server certificate", "Intermediate CA", …
-	SignatureValid     *bool    `json:"signatureValid"` // signed by the next cert (or itself); null if the issuer was not sent
+	SignatureValid     *bool    `json:"signatureValid"` // signed by the next cert (or itself); null if the issuer was not sent or Go cannot check the algorithm
 	SubjectOrg         *string  `json:"subjectOrg"`
 	SubjectDN          string   `json:"subjectDN"` // "C=US, O=Example, CN=example.com" (DER order)
 	IssuerOrg          *string  `json:"issuerOrg"`
@@ -1921,6 +2029,13 @@ type chainLink struct {
 	SHA256             string   `json:"sha256"`
 	SHA1               string   `json:"sha1"`
 	PEM                string   `json:"pem"`
+
+	// Not reported. selfSigned: the certificate's own key made the signature —
+	// SignatureValid alone does not say so, a self-issued certificate may also
+	// be signed by the next one. unchecked: the issuer was sent, but Go does
+	// not support the signature algorithm or the issuer's key type.
+	selfSigned bool
+	unchecked  bool
 }
 
 // tlsVersionName maps tls.Version* constants to human-readable names.
@@ -2039,6 +2154,8 @@ func openSSLSigAlgName(a x509.SignatureAlgorithm) string {
 		return "ecdsa-with-SHA512"
 	case x509.PureEd25519:
 		return "ED25519"
+	case x509.UnknownSignatureAlgorithm:
+		return "Unknown" // String() would be "0"
 	default:
 		return a.String()
 	}
@@ -2067,6 +2184,14 @@ var dnShortNames = map[string]string{
 	"2.5.4.97":                   "organizationIdentifier",
 	"1.2.840.113549.1.9.1":       "emailAddress",
 	"0.9.2342.19200300.100.1.25": "DC",
+	"0.9.2342.19200300.100.1.1":  "UID",
+	"2.5.4.12":                   "title",
+	"2.5.4.13":                   "description",
+	"2.5.4.41":                   "name",
+	"2.5.4.43":                   "initials",
+	"2.5.4.46":                   "dnQualifier",
+	"2.5.4.65":                   "pseudonym",
+	"1.2.840.113549.1.9.2":       "unstructuredName",
 	"1.3.6.1.4.1.311.60.2.1.1":   "jurisdictionL",
 	"1.3.6.1.4.1.311.60.2.1.2":   "jurisdictionST",
 	"1.3.6.1.4.1.311.60.2.1.3":   "jurisdictionC",
@@ -2172,10 +2297,15 @@ func describePublicKey(c *x509.Certificate) (desc string, rsaBits *int) {
 			return "Unknown", nil
 		}
 		return fmt.Sprintf("DSA %d bit", pub.P.BitLen()), nil
+	case *mldsa.PublicKey:
+		if pub == nil {
+			return "Unknown", nil
+		}
+		return pub.Parameters().String(), nil // "ML-DSA-65"
 	default:
-		// Includes a nil key, and X25519 (*ecdh.PublicKey) — the only other key
-		// type crypto/x509 parses, which a TLS server certificate cannot use.
-		// PHP's "Other (N bit)" branch therefore has no Go equivalent.
+		// Includes a nil key (a type crypto/x509 does not parse), and X25519
+		// (*ecdh.PublicKey), which a TLS server certificate cannot use. PHP's
+		// "Other (N bit)" branch has no Go equivalent.
 		return "Unknown", nil
 	}
 }
@@ -2226,9 +2356,22 @@ func isSelfSigned(c *x509.Certificate) bool {
 // step an issuer whose subject matches and whose key made the signature, in
 // any order. Like OpenSSL's verify error 19 versus 20: a self-signed root
 // the leaf cannot reach (intermediate missing or wrong) leaves the chain
-// incomplete rather than ending in an untrusted root. Each step moves to a
-// certificate not yet visited, so the walk ends after len(certs) steps.
+// incomplete rather than ending in an untrusted root.
 func servedChainReachesRoot(certs []*x509.Certificate) bool {
+	return chainReachesRoot(certs, signatureValid)
+}
+
+// chainReachesRoot is the walk behind servedChainReachesRoot; signed reports
+// whether parent's key made child's signature.
+//
+// The server chooses the chain, and crypto/tls accepts several hundred
+// certificates in one message. Each step may check every certificate not yet
+// visited, so the walk only looks at the first maxChainCerts — the ones the
+// report describes — which keeps it below maxChainCerts² signature checks.
+func chainReachesRoot(certs []*x509.Certificate, signed func(child, parent *x509.Certificate) bool) bool {
+	if len(certs) > maxChainCerts {
+		certs = certs[:maxChainCerts]
+	}
 	if len(certs) < 2 {
 		return false
 	}
@@ -2238,7 +2381,7 @@ func servedChainReachesRoot(certs []*x509.Certificate) bool {
 	for {
 		next := -1
 		for i, c := range certs {
-			if !visited[i] && bytes.Equal(c.RawSubject, cur.RawIssuer) && signatureValid(cur, c) {
+			if !visited[i] && bytes.Equal(c.RawSubject, cur.RawIssuer) && signed(cur, c) {
 				next = i
 				break
 			}
@@ -2246,7 +2389,7 @@ func servedChainReachesRoot(certs []*x509.Certificate) bool {
 		if next < 0 {
 			return false
 		}
-		if isSelfSigned(certs[next]) {
+		if isSelfIssued(certs[next]) && signed(certs[next], certs[next]) {
 			return true
 		}
 		visited[next] = true
@@ -2307,31 +2450,43 @@ func describeCertificate(c *x509.Certificate, now time.Time) chainLink {
 	}
 }
 
-// signatureValid reports whether parent's key made child's signature — a pure
+// signatureValid reports whether parent's key made child's signature. A
+// signature Go cannot check counts as not valid; checkSignature tells the two
+// apart.
+func signatureValid(child, parent *x509.Certificate) bool {
+	v := checkSignature(child, parent)
+	return v != nil && *v
+}
+
+// checkSignature checks child's signature against parent's key — a pure
 // signature check like openssl_x509_verify, nothing else. Not
 // CheckSignatureFrom: that also demands that parent is a CA, which would
-// report a self-signed leaf as broken.
-func signatureValid(child, parent *x509.Certificate) bool {
+// report a self-signed leaf as broken. Returns nil when the question cannot be
+// answered: a signature algorithm or key type crypto/x509 does not support
+// (sha224WithRSAEncryption, for one).
+func checkSignature(child, parent *x509.Certificate) *bool {
 	if child == nil || parent == nil || parent.PublicKey == nil {
-		return false
+		return nil
 	}
 	err := parent.CheckSignature(child.SignatureAlgorithm, child.RawTBSCertificate, child.Signature)
-	if err == nil {
-		return true
+	if errors.Is(err, x509.ErrUnsupportedAlgorithm) {
+		return nil
 	}
+	valid := err == nil
 	// crypto/x509 refuses MD5 outright, OpenSSL still checks it. Only the
 	// display depends on this; nothing is ever trusted because of it.
 	var insecure x509.InsecureAlgorithmError
 	if errors.As(err, &insecure) && child.SignatureAlgorithm == x509.MD5WithRSA {
 		if pub, ok := parent.PublicKey.(*rsa.PublicKey); ok {
 			sum := md5.Sum(child.RawTBSCertificate)
-			return rsa.VerifyPKCS1v15(pub, crypto.MD5, sum[:], child.Signature) == nil
+			valid = rsa.VerifyPKCS1v15(pub, crypto.MD5, sum[:], child.Signature) == nil
 		}
 	}
-	return false
+	return &valid
 }
 
-// maxChainCerts caps how many certificates of a served chain are described.
+// maxChainCerts caps how many certificates of a served chain are described and
+// walked (chainReachesRoot).
 const maxChainCerts = 10
 
 // rootWord matches a CA named "… Root …"; such a CA with an issuer other than
@@ -2349,19 +2504,33 @@ func buildCertificateChain(certs []*x509.Certificate, now time.Time) []chainLink
 		link := describeCertificate(c, now)
 		link.Position = i + 1
 
+		hasNext := i+1 < len(certs)
 		switch {
 		case link.SelfIssued:
-			v := signatureValid(c, c)
-			link.SignatureValid = &v
-		case i+1 < len(certs):
-			v := signatureValid(c, certs[i+1])
-			link.SignatureValid = &v
+			link.SignatureValid = checkSignature(c, c)
+			link.selfSigned = link.SignatureValid != nil && *link.SignatureValid
+			link.unchecked = link.SignatureValid == nil
+			if link.selfSigned {
+				break
+			}
+			// Same name as its issuer, but another key: a server certificate
+			// carrying its CA's name, or a CA key rollover.
+			if hasNext {
+				if v := checkSignature(c, certs[i+1]); v == nil || *v {
+					link.SignatureValid, link.unchecked = v, v == nil
+				}
+			} else if len(c.AuthorityKeyId) > 0 && !bytes.Equal(c.AuthorityKeyId, c.SubjectKeyId) {
+				link.SignatureValid, link.unchecked = nil, false // the issuer was not sent
+			}
+		case hasNext:
+			link.SignatureValid = checkSignature(c, certs[i+1])
+			link.unchecked = link.SignatureValid == nil
 		}
 
 		switch {
 		case i == 0:
 			link.Label = "Server certificate"
-		case link.SelfIssued && link.SignatureValid != nil && *link.SignatureValid:
+		case link.selfSigned:
 			link.Label = "Root CA (self-signed)"
 		case link.IsCA && rootWord.MatchString(link.Subject):
 			link.Label = "Cross-signed root (acts as intermediate)"
@@ -2437,7 +2606,8 @@ func certMatchesHost(host string, sans []string, cn string) *bool {
 var weakSigAlg = regexp.MustCompile(`(?i)md5|sha1With|sha1-`)
 
 // certificateIssues is a port of the dns-ssl tool's certificateIssues(): the
-// same rules, order and English messages.
+// same rules, order and English messages, plus a warning for a signature that
+// Go cannot check. verdictIssues adds what only the failed connection knows.
 func certificateIssues(chain []chainLink, hostMatch *bool, selfSigned bool, now time.Time) []certIssue {
 	issues := []certIssue{}
 	if len(chain) == 0 {
@@ -2492,12 +2662,30 @@ func certificateIssues(chain []chainLink, hostMatch *bool, selfSigned bool, now 
 			break
 		}
 	}
+	for _, c := range chain {
+		if c.unchecked {
+			add("warning", "%s: the signature could not be checked (algorithm or key type not supported by localproxy).", c.Subject)
+		}
+	}
 	return issues
 }
 
 // -----------------------------------------------------------------------
 // TLS verdict and the handshake-only diagnostic probe
 // -----------------------------------------------------------------------
+
+// weakSignatureHint reports whether crypto/x509 rejected a candidate authority
+// because the signature uses an algorithm it refuses (SHA-1, MD5): the issuer
+// is known, the signature is what is not accepted. The hint is unexported and
+// only shows in the error text: `… (possibly because of "x509: cannot verify
+// signature: insecure algorithm SHA1-RSA" while trying to verify candidate
+// authority certificate "…")`. Only the part before the candidate's name
+// counts — the server chooses that name. The platform verifiers (Windows,
+// macOS) give no such hint.
+func weakSignatureHint(err x509.UnknownAuthorityError) bool {
+	hint, _, _ := strings.Cut(err.Error(), " while trying to verify candidate")
+	return strings.Contains(hint, "insecure algorithm")
+}
 
 // classifyTLSFailure explains a failed TLS connection in the PHP proxy's two
 // vocabularies: errorType as the dns-ssl tool shows it (classifyProxySslError)
@@ -2530,6 +2718,9 @@ func classifyTLSFailure(err error, certs []*x509.Certificate, now time.Time) (er
 	if errors.As(err, &unknown) || errors.As(err, &noRoots) {
 		if len(certs) > 0 && isSelfSigned(certs[0]) {
 			return "Self-signed certificate", "Self-signed certificate"
+		}
+		if weakSignatureHint(unknown) {
+			return "TLS/SSL error", "CA signature digest algorithm too weak"
 		}
 		if servedChainReachesRoot(certs) {
 			return "Untrusted root certificate in the chain", "Self-signed certificate in chain"
@@ -2580,6 +2771,9 @@ var errNoProbeAddress = errors.New("no connected address to probe")
 // For a request whose start URL is an --allow-local target (localStartFrom on
 // ctx) the probe decides exactly as localGuard does: when localVerdict allows
 // host on that IP, it may dial that one ip:port and nothing else (LOCAL-5).
+//
+// A handshake that fails after the server's certificate was read still counts
+// as a result; the late error goes to the log.
 func probeTLS(ctx context.Context, cfg *config, host, port, ip string) (*tls.ConnectionState, error) {
 	ctx, cancel := context.WithTimeout(ctx, tlsProbeTimeout) // never exceeds the parent's deadline
 	defer cancel()
@@ -2619,16 +2813,29 @@ func probeTLS(ctx context.Context, cfg *config, host, port, ip string) (*tls.Con
 	// is never handed to an http.Transport. The trust verdict reported to the
 	// client comes from the verified content connection (classifyTLSFailure),
 	// not from this probe.
+	//
+	// VerifyConnection verifies nothing here, it only keeps the state: up to
+	// TLS 1.2 the server's certificate arrives before the handshake can still
+	// fail, for instance because the server wants a client certificate.
+	var seen *tls.ConnectionState
 	tc := tls.Client(raw, &tls.Config{
 		ServerName:         sni,
 		InsecureSkipVerify: true,
 		MinVersion:         tls.VersionTLS10,
 		CipherSuites:       suites,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			seen = &cs
+			return nil
+		},
 	})
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = tc.SetDeadline(deadline)
 	}
 	if err := tc.HandshakeContext(ctx); err != nil {
+		if seen != nil {
+			log.Printf("tls probe for %s: handshake failed after the certificate: %v", host, err)
+			return seen, nil
+		}
 		return nil, err
 	}
 	state := tc.ConnectionState()
@@ -2675,8 +2882,66 @@ func diagnoseTLSFailure(ctx context.Context, cfg *config, target *url.URL, ip st
 	info := buildSSLInfo(certs, state, host, false, &verifyText, &errorType, source, now)
 	if info != nil {
 		info.ProbeError = note
+		info.Issues = append(info.Issues, verdictIssues(info, certs, cfg.rootCAs, reqErr, now)...)
 	}
 	return info
+}
+
+// verdictIssues explains what the verdict alone leaves open, without changing
+// it:
+//
+//   - hostMatch follows the PHP proxy's rule (CN fallback, any SAN type), the
+//     verdict crypto/x509's stricter one, so a report can say "covered" and
+//     "host name does not match" at once.
+//   - crypto/x509 checks validity, then the host name, then the chain, and
+//     stops at the first fault. An untrusted chain stays hidden behind the
+//     first two; OpenSSL reports it first.
+func verdictIssues(info *sslInfo, certs []*x509.Certificate, roots *x509.CertPool, reqErr error, now time.Time) []certIssue {
+	var issues []certIssue
+	var hostErr x509.HostnameError
+	if errors.As(reqErr, &hostErr) && info.HostMatch != nil && *info.HostMatch {
+		issues = append(issues, certIssue{Type: "error", Msg: "The certificate has no matching subjectAltName of the right type — " +
+			"browsers ignore the CN and expect an IP address as an IP entry, so they reject it."})
+	}
+	if !info.SelfSigned { // certificateIssues already says so
+		if reason := hiddenTrustFailure(certs, roots, reqErr, now); reason != "" {
+			issues = append(issues, certIssue{Type: "error", Msg: "The certificate chain is also not trusted: " + reason + "."})
+		}
+	}
+	return issues
+}
+
+// hiddenTrustFailure verifies the chain once more, without the host name and at
+// a time within the leaf's validity, when reqErr is a validity or host name
+// error. It returns the classified reason when the chain leads to no trusted
+// root, else "". Any other outcome — including an issuer that was not valid at
+// that time, or a signature algorithm Go refuses — proves no distrust.
+// crypto/x509 limits its own work (100 signature checks).
+func hiddenTrustFailure(certs []*x509.Certificate, roots *x509.CertPool, reqErr error, now time.Time) string {
+	var hostErr x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	if !errors.As(reqErr, &hostErr) && !(errors.As(reqErr, &invalid) && invalid.Reason == x509.Expired) {
+		return ""
+	}
+	leaf := certs[0]
+	at := now
+	if at.After(leaf.NotAfter) {
+		at = leaf.NotAfter
+	}
+	if at.Before(leaf.NotBefore) {
+		at = leaf.NotBefore
+	}
+	opts := x509.VerifyOptions{Roots: roots, CurrentTime: at, Intermediates: x509.NewCertPool()}
+	for _, c := range certs[1:] {
+		opts.Intermediates.AddCert(c)
+	}
+	_, err := leaf.Verify(opts)
+	var unknown x509.UnknownAuthorityError
+	if !errors.As(err, &unknown) || weakSignatureHint(unknown) {
+		return ""
+	}
+	reason, _ := classifyTLSFailure(unknown, certs, now)
+	return reason
 }
 
 // diagnoseRequestTLS runs diagnoseTLSFailure for a diag=1 request with a budget
@@ -2699,6 +2964,10 @@ func buildSSLInfo(certs []*x509.Certificate, state *tls.ConnectionState, host st
 	}
 	leaf := certs[0]
 	chain := buildCertificateChain(certs, now)
+	signatureAlgorithm := leaf.SignatureAlgorithm.String()
+	if leaf.SignatureAlgorithm == x509.UnknownSignatureAlgorithm {
+		signatureAlgorithm = "Unknown" // String() would be "0"
+	}
 
 	info := &sslInfo{
 		Subject:            leaf.Subject.CommonName,
@@ -2708,7 +2977,7 @@ func buildSSLInfo(certs []*x509.Certificate, state *tls.ConnectionState, host st
 		DaysLeft:           daysUntil(leaf.NotAfter, now),
 		SANs:               chain[0].SANs, // DNS names and IPs: an IP-only cert would otherwise report none
 		Chain:              chain,
-		SignatureAlgorithm: leaf.SignatureAlgorithm.String(),
+		SignatureAlgorithm: signatureAlgorithm,
 		PublicKeyAlgorithm: leaf.PublicKeyAlgorithm.String(),
 		Verified:           verified,
 		Valid:              verified,
@@ -2730,7 +2999,7 @@ func buildSSLInfo(certs []*x509.Certificate, state *tls.ConnectionState, host st
 	}
 
 	info.HostMatch = certMatchesHost(host, chain[0].SANs, chain[0].Subject)
-	info.SelfSigned = chain[0].SelfIssued && chain[0].SignatureValid != nil && *chain[0].SignatureValid
+	info.SelfSigned = chain[0].selfSigned
 	info.Issues = certificateIssues(chain, info.HostMatch, info.SelfSigned, now)
 	return info
 }
@@ -2746,7 +3015,8 @@ func extractSSLInfo(state *tls.ConnectionState, host string) *sslInfo {
 
 // doTraced performs one upstream request with a connTrace of its own, attached
 // to that request only — so timing and IP describe exactly this request, not a
-// probe that ran before it. The caller closes resp.Body.
+// probe that ran before it. An aborted TLS handshake is marked as such in err
+// (refineError). The caller closes resp.Body.
 //
 // Credentials on ctx (withTargetAuth) are attached last, after tweak, and only
 // where attachTargetAuth allows — the single place that sets Authorization.
@@ -2763,7 +3033,7 @@ func doTraced(ctx context.Context, client *http.Client, method, target string, b
 	}
 	attachTargetAuth(req)
 	resp, err = roundTrip(client, req)
-	return resp, ct, start, err
+	return resp, ct, start, ct.refineError(ctx, err)
 }
 
 // roundTrip sends exactly one request through client's transport.

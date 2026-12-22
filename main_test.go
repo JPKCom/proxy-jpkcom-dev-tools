@@ -2358,8 +2358,8 @@ func TestOpenSSLSigAlgName(t *testing.T) {
 			t.Errorf("openSSLSigAlgName(%v) = %q, want %q", alg, got, want)
 		}
 	}
-	if got := openSSLSigAlgName(x509.UnknownSignatureAlgorithm); got != x509.UnknownSignatureAlgorithm.String() {
-		t.Errorf("unknown algorithm: got %q, want Go's own name", got)
+	if got := openSSLSigAlgName(x509.UnknownSignatureAlgorithm); got != "Unknown" {
+		t.Errorf("unknown algorithm: got %q, want Unknown (Go's own String() is \"0\")", got)
 	}
 }
 
