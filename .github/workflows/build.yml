@@ -207,7 +207,7 @@ jobs:
       # checked first, and the draft is published by hand after the JPKCom
       # Tools deploy (release order: tools first, then the proxy).
       - name: Create release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: dist/*
           body_path: ${{ steps.notes.outputs.path }}
