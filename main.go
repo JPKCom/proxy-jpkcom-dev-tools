@@ -1098,6 +1098,13 @@ func classifyUpstreamError(err error) (code string, message string) {
 		return "tls_error", "upstream did not respond with TLS"
 	}
 
+	// The peer dropped the connection in the middle of the handshake instead of
+	// sending an alert (see connTrace.refineError).
+	var aborted *handshakeAbortError
+	if errors.As(err, &aborted) {
+		return "tls_error", "TLS handshake failed"
+	}
+
 	// Connection refused / unreachable — but not every *net.OpError is a socket
 	// failure. crypto/tls reports handshake alerts (protocol version, cipher
 	// suite, certificate_required, …) as an *net.OpError with Op "remote error"
@@ -1108,6 +1115,9 @@ func classifyUpstreamError(err error) (code string, message string) {
 	if errors.As(err, &opErr) {
 		if opErr.Op == "remote error" || opErr.Op == "local error" {
 			return "tls_error", "TLS handshake failed"
+		}
+		if connectionInterrupted(opErr) {
+			return "connection_error", "connection to upstream host was interrupted"
 		}
 		return "connection_error", "could not connect to upstream host"
 	}
@@ -1125,6 +1135,21 @@ func classifyUpstreamError(err error) (code string, message string) {
 
 	return "upstream_error", "upstream request failed"
 }
+
+// connectionInterrupted reports whether a socket error happened on a connection
+// that had already been made: reading and writing need one, dialling does not.
+func connectionInterrupted(err *net.OpError) bool {
+	return err.Op == "read" || err.Op == "write"
+}
+
+// handshakeAbortError marks an error as a TLS handshake that started and then
+// died with the connection — closed or reset by the peer, without an alert.
+// The error itself (a bare EOF, a failed read) cannot be told from the same
+// failure after the handshake; only connTrace knows.
+type handshakeAbortError struct{ err error }
+
+func (e *handshakeAbortError) Error() string { return e.err.Error() + " (during the TLS handshake)" }
+func (e *handshakeAbortError) Unwrap() error { return e.err }
 
 // isTimeout reports whether err stems from a deadline: an expired context or a
 // net.Error that says so itself.
@@ -1181,6 +1206,10 @@ func proxyErrorType(code string, err error) string {
 	case "dns_error":
 		return "Could not resolve host"
 	case "connection_error":
+		var opErr *net.OpError
+		if errors.As(err, &opErr) && connectionInterrupted(opErr) {
+			return "Connection interrupted"
+		}
 		return "Could not connect to host"
 	case "timeout":
 		return "Connection timeout"
@@ -1218,14 +1247,59 @@ func leafError(err error) error {
 // connTrace captures connection-level metadata via httptrace hooks.
 type connTrace struct {
 	mu           sync.Mutex
+	dial         connPhases           // the dial made for this request, so far
+	dialStarts   map[string]time.Time // running dials by address, see ConnectDone
+	used         *connPhases          // dial as it was when the request got its connection; nil until then
+	tlsErr       error                // why the TLS handshake failed
+	gotFirstByte time.Time
+	remoteAddr   string // "ip:port" from ConnectDone, then GotConn
+}
+
+// connPhases holds the start and end of the phases of one dial.
+type connPhases struct {
 	dnsStart     time.Time
 	dnsDone      time.Time
 	connectStart time.Time
 	connectDone  time.Time
 	tlsStart     time.Time
 	tlsDone      time.Time
-	gotFirstByte time.Time
-	remoteAddr   string // "ip:port" from ConnectDone
+}
+
+// phases returns what to report: the dial up to the moment the request got its
+// connection, or the dial so far when it never got one. Parallel requests to
+// one HTTP/2 host may share a connection; a request that was handed one before
+// its own dial finished reports 0 for the phases it did not go through.
+func (ct *connTrace) phases() connPhases {
+	if ct.used != nil {
+		return *ct.used
+	}
+	return ct.dial
+}
+
+// refineError marks err as a handshakeAbortError when the trace shows that it
+// ended the TLS handshake and that the peer simply dropped the connection.
+// Legacy servers and middleboxes do that to a ClientHello they do not like.
+// Everything else — timeouts, a cancelled request, a refused or blocked dial,
+// alerts, certificate errors, a failure after the handshake — is unchanged.
+func (ct *connTrace) refineError(ctx context.Context, err error) error {
+	if err == nil || ctx.Err() != nil || isTimeout(err) {
+		return err
+	}
+	ct.mu.Lock()
+	tlsErr := ct.tlsErr
+	if ct.used != nil {
+		tlsErr = nil // the request got a connection; its own dial is irrelevant
+	}
+	ct.mu.Unlock()
+	if tlsErr == nil || !errors.Is(err, tlsErr) {
+		return err
+	}
+	var opErr *net.OpError
+	if errors.Is(tlsErr, io.EOF) || errors.Is(tlsErr, io.ErrUnexpectedEOF) ||
+		(errors.As(tlsErr, &opErr) && connectionInterrupted(opErr)) {
+		return &handshakeAbortError{err}
+	}
+	return err
 }
 
 // attach returns a context instrumented with httptrace hooks that populate ct.
@@ -1233,41 +1307,68 @@ func (ct *connTrace) attach(ctx context.Context) context.Context {
 	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		DNSStart: func(_ httptrace.DNSStartInfo) {
 			ct.mu.Lock()
-			ct.dnsStart = time.Now()
+			ct.dial.dnsStart = time.Now()
 			ct.mu.Unlock()
 		},
 		DNSDone: func(_ httptrace.DNSDoneInfo) {
 			ct.mu.Lock()
-			ct.dnsDone = time.Now()
+			ct.dial.dnsDone = time.Now()
 			ct.mu.Unlock()
 		},
-		ConnectStart: func(_, _ string) {
+		// Happy Eyeballs races several dials, so each address keeps its own
+		// start time.
+		ConnectStart: func(_, addr string) {
 			ct.mu.Lock()
-			ct.connectStart = time.Now()
+			if ct.dialStarts == nil {
+				ct.dialStarts = make(map[string]time.Time)
+			}
+			ct.dialStarts[addr] = time.Now()
 			ct.mu.Unlock()
 		},
-		// Only a successful connect counts. With Happy Eyeballs several dials
-		// race, and a losing racer's late, failed ConnectDone would otherwise
-		// overwrite the winner — reporting an IP (and a probe target) that
-		// never served the response.
+		// The first successful connect of a race counts. A losing racer's late
+		// ConnectDone — failed or not — would otherwise overwrite the winner,
+		// reporting an IP (and a probe target) that never served the response.
+		// Forgetting the running dials here makes it recognisable, while a
+		// later dial for the same request registers itself anew.
 		ConnectDone: func(_, addr string, err error) {
 			if err != nil {
 				return
 			}
 			ct.mu.Lock()
-			ct.connectDone = time.Now()
-			ct.remoteAddr = addr
-			ct.mu.Unlock()
+			defer ct.mu.Unlock()
+			start, running := ct.dialStarts[addr]
+			if !running && ct.remoteAddr != "" {
+				return
+			}
+			ct.dialStarts = nil
+			ct.dial.connectStart, ct.dial.connectDone = start, time.Now()
+			if ct.used == nil {
+				ct.remoteAddr = addr
+			}
 		},
 		TLSHandshakeStart: func() {
 			ct.mu.Lock()
-			ct.tlsStart = time.Now()
+			ct.dial.tlsStart, ct.dial.tlsDone, ct.tlsErr = time.Now(), time.Time{}, nil
 			ct.mu.Unlock()
 		},
-		TLSHandshakeDone: func(_ tls.ConnectionState, _ error) {
+		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
 			ct.mu.Lock()
-			ct.tlsDone = time.Now()
+			ct.dial.tlsDone, ct.tlsErr = time.Now(), err
 			ct.mu.Unlock()
+		},
+		// The connection the request really uses. It has the last word on the
+		// address, but does not replace ConnectDone: it is not reached when the
+		// TLS handshake fails, and the diagnostic probe needs the IP then.
+		GotConn: func(info httptrace.GotConnInfo) {
+			ct.mu.Lock()
+			defer ct.mu.Unlock()
+			used := ct.dial
+			ct.used = &used
+			if info.Conn != nil {
+				if addr := info.Conn.RemoteAddr(); addr != nil {
+					ct.remoteAddr = addr.String()
+				}
+			}
 		},
 		GotFirstResponseByte: func() {
 			ct.mu.Lock()
@@ -1282,20 +1383,21 @@ func (ct *connTrace) attach(ctx context.Context) context.Context {
 func (ct *connTrace) timingHeader(requestStart time.Time) string {
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
+	p := ct.phases()
 
 	ms := func(d time.Duration) int64 {
 		return int64(math.Round(float64(d.Microseconds()) / 1000.0))
 	}
 
 	var dns, tcp, ssl, ttfb int64
-	if !ct.dnsStart.IsZero() && !ct.dnsDone.IsZero() {
-		dns = ms(ct.dnsDone.Sub(ct.dnsStart))
+	if !p.dnsStart.IsZero() && !p.dnsDone.IsZero() {
+		dns = ms(p.dnsDone.Sub(p.dnsStart))
 	}
-	if !ct.connectStart.IsZero() && !ct.connectDone.IsZero() {
-		tcp = ms(ct.connectDone.Sub(ct.connectStart))
+	if !p.connectStart.IsZero() && !p.connectDone.IsZero() {
+		tcp = ms(p.connectDone.Sub(p.connectStart))
 	}
-	if !ct.tlsStart.IsZero() && !ct.tlsDone.IsZero() {
-		ssl = ms(ct.tlsDone.Sub(ct.tlsStart))
+	if !p.tlsStart.IsZero() && !p.tlsDone.IsZero() {
+		ssl = ms(p.tlsDone.Sub(p.tlsStart))
 	}
 	total := ms(time.Since(requestStart))
 	if !ct.gotFirstByte.IsZero() {
@@ -1309,24 +1411,25 @@ func (ct *connTrace) timingHeader(requestStart time.Time) string {
 func (ct *connTrace) timingMap(requestStart time.Time) map[string]float64 {
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
+	p := ct.phases()
 
 	msf := func(d time.Duration) float64 {
 		return math.Round(float64(d.Microseconds())/100.0) / 10.0
 	}
 
 	m := make(map[string]float64)
-	if !ct.dnsStart.IsZero() && !ct.dnsDone.IsZero() {
-		m["dnsLookup"] = msf(ct.dnsDone.Sub(ct.dnsStart))
+	if !p.dnsStart.IsZero() && !p.dnsDone.IsZero() {
+		m["dnsLookup"] = msf(p.dnsDone.Sub(p.dnsStart))
 	} else {
 		m["dnsLookup"] = 0
 	}
-	if !ct.connectStart.IsZero() && !ct.connectDone.IsZero() {
-		m["tcpConnect"] = msf(ct.connectDone.Sub(ct.connectStart))
+	if !p.connectStart.IsZero() && !p.connectDone.IsZero() {
+		m["tcpConnect"] = msf(p.connectDone.Sub(p.connectStart))
 	} else {
 		m["tcpConnect"] = 0
 	}
-	if !ct.tlsStart.IsZero() && !ct.tlsDone.IsZero() {
-		m["sslHandshake"] = msf(ct.tlsDone.Sub(ct.tlsStart))
+	if !p.tlsStart.IsZero() && !p.tlsDone.IsZero() {
+		m["sslHandshake"] = msf(p.tlsDone.Sub(p.tlsStart))
 	} else {
 		m["sslHandshake"] = 0
 	}
@@ -1339,7 +1442,8 @@ func (ct *connTrace) timingMap(requestStart time.Time) map[string]float64 {
 	return m
 }
 
-// remoteIP extracts just the IP from the captured "ip:port" address.
+// remoteIP returns the IP of the connection the request used, or — when it
+// never got one — of the last one that was made. "" when none was.
 func (ct *connTrace) remoteIP() string {
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
@@ -2486,7 +2590,7 @@ func classifyTLSFailure(err error, certs []*x509.Certificate, now time.Time) (er
 		if len(certs) > 0 && isSelfSigned(certs[0]) {
 			return "Self-signed certificate", "Self-signed certificate"
 		}
-		if unknown.Cert != nil && weakSignatureHint(unknown) {
+		if weakSignatureHint(unknown) {
 			return "TLS/SSL error", "CA signature digest algorithm too weak"
 		}
 		if servedChainReachesRoot(certs) {
@@ -2782,7 +2886,8 @@ func extractSSLInfo(state *tls.ConnectionState, host string) *sslInfo {
 
 // doTraced performs one upstream request with a connTrace of its own, attached
 // to that request only — so timing and IP describe exactly this request, not a
-// probe that ran before it. The caller closes resp.Body.
+// probe that ran before it. An aborted TLS handshake is marked as such in err
+// (refineError). The caller closes resp.Body.
 //
 // Credentials on ctx (withTargetAuth) are attached last, after tweak, and only
 // where attachTargetAuth allows — the single place that sets Authorization.
@@ -2799,7 +2904,7 @@ func doTraced(ctx context.Context, client *http.Client, method, target string, b
 	}
 	attachTargetAuth(req)
 	resp, err = client.Do(req)
-	return resp, ct, start, err
+	return resp, ct, start, ct.refineError(ctx, err)
 }
 
 // newUpstreamRequest builds an upstream request with the browser's headers

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto"
 	"crypto/mldsa"
 	"crypto/tls"
@@ -9,10 +11,16 @@ import (
 	"encoding/asn1"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
+	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -23,6 +31,60 @@ import (
 // -----------------------------------------------------------------------
 // Helpers
 // -----------------------------------------------------------------------
+
+// abortServer accepts TCP connections, reads the first bytes the client sends
+// and then drops the connection — with a FIN, or with a RST when reset is set.
+// When accept is non-nil and returns true for those bytes, the connection is
+// handed to srv instead of being dropped. Returns the listener's host:port.
+func abortServer(t *testing.T, reset bool, accept func(first []byte) bool, srv *tls.Config) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Go(func() {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				buf := make([]byte, 16<<10)
+				n, _ := c.Read(buf)
+				if accept != nil && accept(buf[:n]) {
+					tc := tls.Server(&replayConn{Conn: c, head: bytes.NewReader(buf[:n])}, srv)
+					_ = tc.Handshake()
+					_, _ = io.Copy(io.Discard, tc)
+					return
+				}
+				if reset {
+					_ = c.(*net.TCPConn).SetLinger(0)
+				}
+			})
+		}
+	})
+	t.Cleanup(func() {
+		ln.Close()
+		wg.Wait()
+	})
+	return ln.Addr().String()
+}
+
+// replayConn serves head before the connection's own bytes.
+type replayConn struct {
+	net.Conn
+	head *bytes.Reader
+}
+
+func (c *replayConn) Read(p []byte) (int, error) {
+	if c.head.Len() > 0 {
+		return c.head.Read(p)
+	}
+	return c.Conn.Read(p)
+}
 
 // issueText joins the issues of a report, one "type: msg" per line.
 func issueText(issues []certIssue) string {
@@ -373,6 +435,225 @@ func TestV150_ProbeKeepsChainOfMutualTLS12(t *testing.T) {
 	}
 	if n := requests.Load(); n != 0 {
 		t.Errorf("%d requests reached the handler", n)
+	}
+}
+
+// -----------------------------------------------------------------------
+// F3, F15: connections that break after they were made
+// -----------------------------------------------------------------------
+
+func TestV150_AbortedHandshakeIsTLSError(t *testing.T) {
+	for name, reset := range map[string]bool{"FIN": false, "RST": true} {
+		t.Run(name, func(t *testing.T) {
+			target := "https://" + abortServer(t, reset, nil, nil) + "/"
+			cfg := testCfg(t, nil)
+
+			resp := inspectDiag(t, cfg, target)
+			if resp.Error.Error != "tls_error" || resp.Error.Type != "TLS/SSL error" || resp.Error.Status != 502 ||
+				resp.Error.Message != "TLS handshake failed" {
+				t.Errorf("/inspect error = %+v", resp.Error)
+			}
+			if resp.SSL != nil {
+				t.Errorf("no certificate was ever sent, ssl = %+v", resp.SSL)
+			}
+
+			pe := decodeProxyError(t, doProxy(t, cfg, http.MethodGet, target, "", nil))
+			if pe.Error != "tls_error" || pe.Type != "TLS/SSL error" {
+				t.Errorf("/proxy error = %+v", pe)
+			}
+			page := decodePage(t, doPage(t, cfg, target, "&diag=1"))
+			if page.Error == nil || page.Error.Error != "tls_error" || page.RedirectChain[0].ErrorType != "TLS/SSL error" {
+				t.Errorf("/page error = %+v", page.Error)
+			}
+		})
+	}
+}
+
+// The case the probe exists for: a legacy server that drops a modern
+// ClientHello but talks to one that still offers TLS 1.0.
+func TestV150_ProbeRunsAfterAbortedHandshake(t *testing.T) {
+	_, key, der := newCert(t, certOpts{cn: "legacy-reset.test", key: "rsa2048"}, nil, nil)
+	offersTLS10 := func(hello []byte) bool {
+		// supported_versions extension (0x002b) listing 0x0301.
+		i := bytes.Index(hello, []byte{0x00, 0x2b, 0x00})
+		if i < 0 || i+5 > len(hello) {
+			return false
+		}
+		end := min(i+5+int(hello[i+4]), len(hello))
+		return bytes.Contains(hello[i+5:end], []byte{0x03, 0x01})
+	}
+	addr := abortServer(t, true, offersTLS10, &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+		MinVersion:   tls.VersionTLS10, MaxVersion: tls.VersionTLS10,
+		CipherSuites: []uint16{tls.TLS_RSA_WITH_AES_128_CBC_SHA},
+	})
+	resp := inspectDiag(t, testCfg(t, nil), "https://"+addr+"/")
+	if resp.Error.Error != "tls_error" {
+		t.Fatalf("error = %+v", resp.Error)
+	}
+	if resp.SSL == nil || resp.SSL.Protocol != "TLSv1" || resp.SSL.CertSource != "probe" || resp.SSL.Verified {
+		t.Errorf("the probe should have read the certificate: %+v", resp.SSL)
+	}
+}
+
+func TestV150_ResetAfterConnect(t *testing.T) {
+	target := "http://" + abortServer(t, true, nil, nil) + "/"
+	pe := decodeProxyError(t, doProxy(t, testCfg(t, nil), http.MethodGet, target, "", nil))
+	if pe.Error != "connection_error" || pe.Status != 502 ||
+		pe.Message != "connection to upstream host was interrupted" || pe.Type != "Connection interrupted" {
+		t.Errorf("error = %+v", pe)
+	}
+
+	// Nothing listening: still "could not connect".
+	pe = decodeProxyError(t, doProxy(t, testCfg(t, nil), http.MethodGet, closedPortURL(t), "", nil))
+	if pe.Error != "connection_error" || pe.Message != "could not connect to upstream host" || pe.Type != "Could not connect to host" {
+		t.Errorf("refused: error = %+v", pe)
+	}
+}
+
+// Never tls_error: timeouts, cancellation, blocked targets, a handshake that
+// never started, and a failure on a connection other than the handshake's.
+func TestV150_HandshakeRefinementIsNarrow(t *testing.T) {
+	reset := &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
+	wrap := func(err error) error { return &url.Error{Op: "Get", URL: "https://x.test/", Err: err} }
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+
+	for _, tc := range []struct {
+		name  string
+		ctx   context.Context
+		hooks func(*httptrace.ClientTrace)
+		err   error
+		want  string
+	}{
+		{"reset during the handshake", context.Background(),
+			func(h *httptrace.ClientTrace) {
+				h.TLSHandshakeStart()
+				h.TLSHandshakeDone(tls.ConnectionState{}, reset)
+			}, reset, "tls_error"},
+		{"no handshake", context.Background(), func(*httptrace.ClientTrace) {}, reset, "connection_error"},
+		{"handshake succeeded", context.Background(),
+			func(h *httptrace.ClientTrace) { h.TLSHandshakeStart(); h.TLSHandshakeDone(tls.ConnectionState{}, nil) }, reset, "connection_error"},
+		{"own handshake failed, another connection served", context.Background(),
+			func(h *httptrace.ClientTrace) {
+				h.TLSHandshakeStart()
+				h.GotConn(httptrace.GotConnInfo{Conn: conn, Reused: true})
+				h.TLSHandshakeDone(tls.ConnectionState{}, io.EOF)
+			}, io.EOF, "upstream_error"},
+		{"request cancelled", cancelled,
+			func(h *httptrace.ClientTrace) {
+				h.TLSHandshakeStart()
+				h.TLSHandshakeDone(tls.ConnectionState{}, reset)
+			}, reset, "connection_error"},
+		{"timeout", context.Background(), func(h *httptrace.ClientTrace) {
+			h.TLSHandshakeStart()
+			h.TLSHandshakeDone(tls.ConnectionState{}, fakeTimeoutError{})
+		}, fakeTimeoutError{}, "timeout"},
+		{"timed-out read", context.Background(), func(h *httptrace.ClientTrace) {
+			h.TLSHandshakeStart()
+			h.TLSHandshakeDone(tls.ConnectionState{}, &net.OpError{Op: "read", Err: fakeTimeoutError{}})
+		}, &net.OpError{Op: "read", Err: fakeTimeoutError{}}, "timeout"},
+		{"blocked", context.Background(), func(*httptrace.ClientTrace) {}, &net.OpError{Op: "dial", Err: errBlockedTarget}, "blocked_target"},
+	} {
+		ct := &connTrace{}
+		tc.hooks(httptrace.ContextClientTrace(ct.attach(context.Background())))
+		if code, _ := classifyUpstreamError(ct.refineError(tc.ctx, wrap(tc.err))); code != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, code, tc.want)
+		}
+	}
+}
+
+// -----------------------------------------------------------------------
+// F16: connTrace
+// -----------------------------------------------------------------------
+
+// addrConn is a net.Conn that only knows its remote address.
+type addrConn struct {
+	net.Conn
+	remote string
+}
+
+func (c addrConn) RemoteAddr() net.Addr {
+	a, _ := net.ResolveTCPAddr("tcp", c.remote)
+	return a
+}
+
+func TestV150_ConnTrace_HappyEyeballs(t *testing.T) {
+	const v6, v4 = "[2001:db8::1]:443", "192.0.2.1:443"
+	ct := &connTrace{}
+	h := httptrace.ContextClientTrace(ct.attach(context.Background()))
+	h.ConnectStart("tcp", v6)
+	time.Sleep(60 * time.Millisecond)
+	h.ConnectStart("tcp", v4) // the fallback starts late …
+	h.ConnectDone("tcp", v6, nil)
+	h.ConnectDone("tcp", v4, nil) // … and still connects, after IPv6 has won
+
+	if ip := ct.remoteIP(); ip != "2001:db8::1" {
+		t.Errorf("remoteIP = %q before GotConn, want the first connection made", ip)
+	}
+	if ms := ct.timingMap(time.Now())["tcpConnect"]; ms < 60 {
+		t.Errorf("tcpConnect = %v ms, want the winner's own dial (>= 60)", ms)
+	}
+
+	// GotConn has the last word, also over a loser that reports even later.
+	h.GotConn(httptrace.GotConnInfo{Conn: addrConn{remote: v4}})
+	h.ConnectDone("tcp", v6, nil)
+	if ip := ct.remoteIP(); ip != "192.0.2.1" {
+		t.Errorf("remoteIP = %q, want the connection that was used", ip)
+	}
+}
+
+// Parallel requests to one HTTP/2 host may share a connection. The one that
+// did not dial still knows whom it talks to.
+func TestV150_ConnTrace_SharedHTTP2Connection(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(20 * time.Millisecond) // keeps the connection busy for the others to join
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	cfg := testCfg(t, pool)
+	client := newUpstreamClient(cfg)
+	req := httptest.NewRequest(http.MethodGet, "/inspect", nil)
+
+	var wg sync.WaitGroup
+	for i := range 200 {
+		wg.Go(func() {
+			time.Sleep(time.Duration(i) * 200 * time.Microsecond)
+			resp, ct, _, err := doTraced(context.Background(), client, http.MethodGet, srv.URL, req, nil)
+			if err != nil {
+				t.Errorf("request %d: %v", i, err)
+				return
+			}
+			resp.Body.Close()
+			if ip := ct.remoteIP(); ip != "127.0.0.1" {
+				t.Errorf("request %d: ip = %q", i, ip)
+			}
+		})
+	}
+	wg.Wait()
+
+	// A request on its own dials and reports every phase it went through.
+	resp, own, start, err := doTraced(context.Background(), client, http.MethodGet, srv.URL, req, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.ProtoMajor != 2 || own.timingMap(start)["sslHandshake"] == 0 || own.phases().connectDone.IsZero() {
+		t.Errorf("own connection (%s): timing = %v", resp.Proto, own.timingMap(start))
+	}
+
+	// The same without a race: a request that is handed a finished connection.
+	ct := &connTrace{}
+	h := httptrace.ContextClientTrace(ct.attach(context.Background()))
+	h.GotConn(httptrace.GotConnInfo{Conn: addrConn{remote: "192.0.2.7:443"}, Reused: true})
+	if ip := ct.remoteIP(); ip != "192.0.2.7" {
+		t.Errorf("shared connection: ip = %q", ip)
 	}
 }
 
