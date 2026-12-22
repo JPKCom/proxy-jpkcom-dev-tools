@@ -5698,7 +5698,7 @@ func TestBlockedTarget_Reason(t *testing.T) {
 	// start's pre-check by asking the tracer directly.
 	ctx := withLocalStart(context.Background(), false)
 	req := httptest.NewRequest(http.MethodGet, "/page", nil)
-	hops, _, fail := traceRedirectChain(ctx, newUpstreamClient(hcfg), hopStart, req, 20, hcfg)
+	hops, _, _, fail := traceRedirectChain(ctx, newUpstreamClient(hcfg), hopStart, req, 20, hcfg)
 	if fail == nil || fail.pe.Error != "blocked_target" || fail.pe.Reason != reasonAlwaysBlocked {
 		t.Fatalf("/page blocked hop: %+v", fail)
 	}

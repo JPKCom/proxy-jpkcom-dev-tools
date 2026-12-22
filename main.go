@@ -258,8 +258,8 @@ func (c *config) tokenValid(r *http.Request) bool {
 }
 
 // pageBudget is the overall wall-clock cap for a single /page request. That
-// endpoint performs several upstream requests (one HEAD per redirect hop, a
-// HEAD encoding probe and the final GET), so it needs more headroom than a
+// endpoint performs several upstream requests (one HEAD per redirect hop, one
+// for the final URL and its GET), so it needs more headroom than a
 // single request — but it must still be bounded, or a target serving slow
 // redirects could pin a goroutine and a connection for many minutes.
 func (c *config) pageBudget() time.Duration {
@@ -3328,11 +3328,15 @@ func chainStop(code, reason, message string) *proxyError {
 }
 
 // traceRedirectChain follows redirect hops via HEAD requests, recording
-// timing, IP, headers, status and the certificate summary for each 3xx hop.
-// A server that refuses HEAD (405/501) is asked again with GET, whose body is
-// closed unread. Returns the chain, the final URL (which may be the original
-// URL if no redirects occurred) and — when the chain stopped early — why. The
-// last hop then carries the error.
+// timing, IP, headers, status and the certificate summary for each hop with a
+// Location. A server that refuses HEAD (405/501) is asked again with GET, whose
+// body is closed unread. Returns the chain, the final URL (which may be the
+// original URL if no redirects occurred), that URL's Content-Encoding and —
+// when the chain stopped early — why. The last hop then carries the error.
+//
+// The requests carry the browser's full Accept-Encoding, so finalEncoding is
+// what the server really prefers (br, zstd, …). The caller's body GET only
+// accepts what the stdlib can decode, so its own header would hide that.
 //
 // The parent context carries the overall budget for the /page request. Each hop
 // additionally gets its own per-request timeout, but the parent deadline always
@@ -3342,7 +3346,7 @@ func chainStop(code, reason, message string) *proxyError {
 // Whether the chain may reach --allow-local targets is read from parent
 // (localStartFrom): a public start never redirects into one.
 func traceRedirectChain(parent context.Context, client *http.Client, startURL string, browserReq *http.Request,
-	maxHops int, cfg *config) (hops []pageHop, finalURL string, fail *hopFailure) {
+	maxHops int, cfg *config) (hops []pageHop, finalURL, finalEncoding string, fail *hopFailure) {
 	visited := make(map[string]bool)
 	localStart := localStartFrom(parent)
 
@@ -3355,7 +3359,7 @@ func traceRedirectChain(parent context.Context, client *http.Client, startURL st
 	current, err := url.Parse(startURL)
 	if err != nil {
 		stop(1, startURL, nil, "bad_request", "", "invalid URL")
-		return hops, startURL, fail
+		return hops, startURL, "", fail
 	}
 
 	for i := 0; ; i++ {
@@ -3427,14 +3431,12 @@ func traceRedirectChain(parent context.Context, client *http.Client, startURL st
 		hop.RawHeaders = rawHeaderBlock(resp)
 		setHopCert(&hop, resp.TLS, time.Now())
 
-		// Only record redirect hops (3xx). The final non-redirect hop is
-		// handled by the caller (pageHandler) which does a GET with body.
-		if resp.StatusCode < 300 || resp.StatusCode >= 400 {
-			break
-		}
+		// Only record hops that lead on. The final one — also a 3xx without a
+		// Location (300, 304, a misconfigured 302) — is handled by the caller
+		// (pageHandler), which does a GET with body.
 		loc := lastLocation(resp.Header)
-		if loc == "" {
-			hops = append(hops, hop)
+		if resp.StatusCode < 300 || resp.StatusCode >= 400 || loc == "" {
+			finalEncoding = resp.Header.Get("Content-Encoding")
 			break
 		}
 		next, err := resolveRedirect(current, loc)
@@ -3467,7 +3469,7 @@ func traceRedirectChain(parent context.Context, client *http.Client, startURL st
 		current = next
 	}
 
-	return hops, current.String(), fail
+	return hops, current.String(), finalEncoding, fail
 }
 
 // pageHandler returns an http.Handler for the /page endpoint.
@@ -3499,7 +3501,7 @@ func pageHandler(cfg *config, client *http.Client) http.Handler {
 
 		// ---- Phase 1: Trace redirect chain --------------------------------
 		const maxRedirects = 20
-		hops, finalURL, fail := traceRedirectChain(reqCtx, client, rawTarget, r, maxRedirects, cfg)
+		hops, finalURL, serverContentEncoding, fail := traceRedirectChain(reqCtx, client, rawTarget, r, maxRedirects, cfg)
 
 		// The chain ended with an error: report it with its real code. The
 		// final GET is skipped — there is no trustworthy URL to fetch.
@@ -3529,15 +3531,7 @@ func pageHandler(cfg *config, client *http.Client) http.Handler {
 			final = target
 		}
 
-		// ---- Phase 2: HEAD probe for true Content-Encoding ----------------
-		var serverContentEncoding string
-		{
-			ctx, cancel := context.WithTimeout(reqCtx, cfg.requestTimeout)
-			serverContentEncoding = probeContentEncoding(ctx, client, finalURL, r)
-			cancel()
-		}
-
-		// ---- Phase 3: GET final page with body ----------------------------
+		// ---- Phase 2: GET final page with body ----------------------------
 		ctx, cancel := context.WithTimeout(reqCtx, cfg.requestTimeout)
 		defer cancel()
 
@@ -3593,7 +3587,7 @@ func pageHandler(cfg *config, client *http.Client) http.Handler {
 		for k, v := range resp.Header {
 			hdrs[k] = v
 		}
-		// Restore true Content-Encoding from HEAD probe.
+		// Restore the true Content-Encoding the tracer saw.
 		if serverContentEncoding != "" {
 			hdrs["Content-Encoding"] = []string{serverContentEncoding}
 		}
