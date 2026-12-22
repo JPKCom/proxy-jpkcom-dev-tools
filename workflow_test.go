@@ -94,7 +94,7 @@ func TestWorkflow_CheckoutWithoutPersistedCredentials(t *testing.T) {
 }
 
 // pinnedAction is "uses: owner/repo@<40 hex> # vX.Y.Z". The comment keeps the
-// version readable; Dependabot updates both.
+// version readable; update both together.
 var pinnedAction = regexp.MustCompile(`^uses: [\w.-]+/[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$`)
 
 func TestWorkflow_ActionsPinnedToCommit(t *testing.T) {

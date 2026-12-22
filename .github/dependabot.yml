@@ -1,6 +1,7 @@
 # Keeps the commit pins in .github/workflows up to date: every action is
 # referenced by its full commit SHA (TestWorkflow_ActionsPinnedToCommit), so
-# new versions arrive only as reviewed pull requests.
+# new versions arrive only as reviewed pull requests. Has no effect while pull
+# requests are disabled in the repository settings.
 version: 2
 updates:
   - package-ecosystem: "github-actions"
