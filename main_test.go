@@ -1728,8 +1728,7 @@ func TestProxy_UntruncatedBodyKeepsContentLength(t *testing.T) {
 }
 
 // A compressed body without Content-Length (chunked) is buffered before the
-// headers go out, so a cut there must be announced too — unlike the plain
-// chunked stream, whose headers are already sent when the cap hits.
+// headers go out, so a cut there must be announced too.
 func TestProxy_TruncatedCompressedChunked(t *testing.T) {
 	var page strings.Builder
 	for i := 0; i < 5000; i++ {
@@ -5698,7 +5697,7 @@ func TestBlockedTarget_Reason(t *testing.T) {
 	// start's pre-check by asking the tracer directly.
 	ctx := withLocalStart(context.Background(), false)
 	req := httptest.NewRequest(http.MethodGet, "/page", nil)
-	hops, _, fail := traceRedirectChain(ctx, newUpstreamClient(hcfg), hopStart, req, 20, hcfg)
+	hops, _, _, fail := traceRedirectChain(ctx, newUpstreamClient(hcfg), hopStart, req, 20, hcfg)
 	if fail == nil || fail.pe.Error != "blocked_target" || fail.pe.Reason != reasonAlwaysBlocked {
 		t.Fatalf("/page blocked hop: %+v", fail)
 	}

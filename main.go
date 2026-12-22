@@ -258,8 +258,8 @@ func (c *config) tokenValid(r *http.Request) bool {
 }
 
 // pageBudget is the overall wall-clock cap for a single /page request. That
-// endpoint performs several upstream requests (one HEAD per redirect hop, a
-// HEAD encoding probe and the final GET), so it needs more headroom than a
+// endpoint performs several upstream requests (one HEAD per redirect hop, one
+// for the final URL and its GET), so it needs more headroom than a
 // single request — but it must still be bounded, or a target serving slow
 // redirects could pin a goroutine and a connection for many minutes.
 func (c *config) pageBudget() time.Duration {
@@ -478,7 +478,12 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(v); err != nil {
+	// HTML escaping protects JSON embedded in a page; this is application/json
+	// with nosniff. It would turn every "<", ">" and "&" of a page's HTML into
+	// six bytes, in the response and in the encoder's buffer.
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
 		log.Printf("warn: could not encode JSON response: %v", err)
 	}
 }
@@ -555,11 +560,17 @@ func authorizeRequest(w http.ResponseWriter, r *http.Request, cfg *config, endpo
 		return nil, false
 	}
 
+	// ParseRequestURI expects no fragment and would escape a "#" into the path.
+	// The fragment is the browser's business and never sent (RFC 9110 §7.1); a
+	// "#" that belongs to the path arrives here as "%23".
+	rawTarget, _, _ = strings.Cut(rawTarget, "#")
 	target, err := url.ParseRequestURI(rawTarget)
 	if err != nil || (target.Scheme != "https" && target.Scheme != "http") {
 		writeJSONError(w, r, cfg, "bad_request", "'url' must be a valid http/https URL", http.StatusBadRequest)
 		return nil, false
 	}
+
+	escapeQuerySpaces(target)
 
 	// Credentials for the target (AUTH-2 … AUTH-13). Also strips userinfo
 	// from target, so it never reaches a request, a header, JSON or a log.
@@ -1086,7 +1097,7 @@ func classifyUpstreamError(err error) (code string, message string) {
 	}
 
 	// The target answered, but not with TLS — typically a plain HTTP server
-	// behind an https:// URL. http.Client replaces the RecordHeaderError with
+	// behind an https:// URL. roundTrip replaces the RecordHeaderError with
 	// ErrSchemeMismatch when the answer looks like HTTP, which is the usual
 	// case (https:// on port 80); a bare handshake still sees the former.
 	var recordErr tls.RecordHeaderError
@@ -1357,6 +1368,10 @@ func (ct *connTrace) remoteIP() string {
 // limit the PHP proxy's fetchUrl uses.
 const maxProxyRedirects = 5
 
+// uploadGrace is how much longer than the upstream request /proxy waits for the
+// client to send a POST body.
+const uploadGrace = time.Second
+
 // isFollowableRedirect reports a status whose Location /proxy follows. 300 and
 // 304 carry no single target to go to; they are returned as they are.
 func isFollowableRedirect(status int) bool {
@@ -1431,7 +1446,20 @@ func proxyHandler(cfg *config, client *http.Client) http.Handler {
 		// Only POST forwards the browser's body; GET and HEAD send none.
 		var attachBody func(*http.Request)
 		if r.Method == http.MethodPost {
-			attachBody = func(req *http.Request) { req.Body = r.Body }
+			// The length goes with it: without one, net/http sends the body
+			// chunked, which some servers refuse. -1 (a chunked request) stays
+			// unknown.
+			attachBody = func(req *http.Request) { req.Body, req.ContentLength = r.Body, r.ContentLength }
+
+			// A client that announces a body and stops sending would hold
+			// this handler for ever: the transport returns only when its read
+			// of r.Body does, whatever ctx says. The margin lets ctx expire
+			// first, so the answer is a timeout and not a cancelled request.
+			// Not reset here — net/http drains the rest of the body after the
+			// handler and sets its own deadline before the next request on
+			// the connection. An error means the writer has no deadline (a
+			// test's recorder).
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(cfg.requestTimeout + uploadGrace))
 		}
 
 		current := target
@@ -1512,8 +1540,41 @@ func proxyHandler(cfg *config, client *http.Client) http.Handler {
 		}
 		defer resp.Body.Close()
 
+		cl := resp.Header.Get("Content-Length")
+		ce := resp.Header.Get("Content-Encoding")
+		// Like X-Upstream-IP, this describes the request up to the response
+		// headers, so it is taken before a body is buffered.
+		timing := ct.timingHeader(requestStart)
+
+		// A HEAD answer, a 204 and a 304 have no body to count or to cut,
+		// whatever their headers announce.
+		bodiless := r.Method == http.MethodHead ||
+			resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified
+
 		// ------------------------------------------------------------------
-		// 6. Write CORS headers + upstream response headers to the client.
+		// 6. A body without Content-Length is read completely (capped at
+		//    maxResponseBytes) before anything is written to the client: only
+		//    then can a transfer that breaks off, or runs into the timeout,
+		//    still be answered with an error. Streamed, it would end like a
+		//    complete response. With a Content-Length net/http notices the
+		//    short body itself and breaks the client's connection.
+		// ------------------------------------------------------------------
+		var (
+			buffered  []byte
+			truncated bool
+		)
+		if cl == "" && !bodiless {
+			var err error
+			buffered, truncated, err = readCapped(resp.Body, cfg.maxResponseBytes)
+			if err != nil {
+				log.Printf("upstream body error: %v", err)
+				writeUpstreamError(w, r, cfg, upstreamFailure(ctx, err))
+				return
+			}
+		}
+
+		// ------------------------------------------------------------------
+		// 7. Write CORS headers + upstream response headers to the client.
 		// ------------------------------------------------------------------
 		writeCORSHeaders(w, r, cfg)
 		copyResponseHeaders(resp, w)
@@ -1536,8 +1597,8 @@ func proxyHandler(cfg *config, client *http.Client) http.Handler {
 		if ip := ct.remoteIP(); ip != "" {
 			w.Header().Set("X-Upstream-IP", ip)
 		}
-		w.Header().Set("X-Upstream-Timing", ct.timingHeader(requestStart))
-		if ce := resp.Header.Get("Content-Encoding"); ce != "" {
+		w.Header().Set("X-Upstream-Timing", timing)
+		if ce != "" {
 			w.Header().Set("X-Upstream-Content-Encoding", ce)
 		}
 		// Where a redirect points, resolved against the URL that returned it
@@ -1590,23 +1651,22 @@ func proxyHandler(cfg *config, client *http.Client) http.Handler {
 		w.Header().Set("Access-Control-Expose-Headers", strings.Join(slices.Sorted(maps.Keys(exposeSet)), ", "))
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 
-		cl := resp.Header.Get("Content-Length")
-		ce := resp.Header.Get("Content-Encoding")
-
 		// ------------------------------------------------------------------
-		// 7. Stream the response body (capped at maxResponseBytes if set).
-		//    When Content-Length is missing but the response is compressed
-		//    (chunked + Content-Encoding), buffer to count the transfer size.
-		//    This is safe because the body is already capped at maxResponseBytes.
+		// 8. Send the response body: none, streamed (known size), or the
+		//    bytes buffered above.
 		// ------------------------------------------------------------------
-		var bodySource io.Reader = resp.Body
-		if cfg.maxResponseBytes > 0 {
-			bodySource = io.LimitReader(resp.Body, cfg.maxResponseBytes)
-		}
-
 		if cl != "" {
 			// Known size — report it as upstream metadata either way.
 			w.Header().Set("X-Upstream-Content-Length", cl)
+		}
+
+		if bodiless {
+			w.WriteHeader(resp.StatusCode)
+		} else if cl != "" {
+			var bodySource io.Reader = resp.Body
+			if cfg.maxResponseBytes > 0 {
+				bodySource = io.LimitReader(resp.Body, cfg.maxResponseBytes)
+			}
 
 			// If the upstream body is larger than the cap we are about to
 			// truncate it. Forwarding the original Content-Length would then
@@ -1625,34 +1685,22 @@ func proxyHandler(cfg *config, client *http.Client) http.Handler {
 			if _, err := io.Copy(w, bodySource); err != nil {
 				log.Printf("warn: error streaming response body: %v", err)
 			}
-		} else if ce != "" {
-			// Compressed but chunked — buffer to count transfer size. Because
-			// the whole (capped) body is read before WriteHeader, a cut can
-			// still be announced here, unlike in the plain streaming branch
-			// below. readCapped reads one byte past the cap to know.
-			bodyBytes, truncated, err := readCapped(resp.Body, cfg.maxResponseBytes)
-			if err != nil {
-				log.Printf("warn: error buffering response body: %v", err)
+		} else {
+			// No Content-Length is set here: net/http frames the buffered
+			// bytes itself. The counted transfer size is reported for a
+			// compressed body only; a plain one may have been decompressed by
+			// the transport, and its size is what the caller receives anyway.
+			// On truncation it is the cap, i.e. a lower bound.
+			if ce != "" {
+				w.Header().Set("X-Upstream-Content-Length", strconv.Itoa(len(buffered)))
 			}
-			// No upstream Content-Length reaches the client in this branch
-			// (cl == ""); make sure none is sent, so net/http frames the
-			// buffered bytes itself and never promises more than delivered.
-			w.Header().Del("Content-Length")
-			// On truncation this is the cap, i.e. a lower bound of the size.
-			w.Header().Set("X-Upstream-Content-Length", strconv.Itoa(len(bodyBytes)))
 			if truncated {
 				w.Header().Set("X-Upstream-Truncated", "1")
-				log.Printf("warn: chunked %s body truncated to %d bytes", ce, cfg.maxResponseBytes)
+				log.Printf("warn: upstream body without Content-Length truncated to %d bytes", cfg.maxResponseBytes)
 			}
 			w.WriteHeader(resp.StatusCode)
-			if _, err := w.Write(bodyBytes); err != nil {
+			if _, err := w.Write(buffered); err != nil {
 				log.Printf("warn: error writing response body: %v", err)
-			}
-		} else {
-			// No compression, no Content-Length — just stream.
-			w.WriteHeader(resp.StatusCode)
-			if _, err := io.Copy(w, bodySource); err != nil {
-				log.Printf("warn: error streaming response body: %v", err)
 			}
 		}
 	})
@@ -1687,8 +1735,9 @@ type inspectResponse struct {
 	// target URL (RFC 3986) to an absolute URL without userinfo. Empty unless
 	// the response is a 3xx with a usable Location.
 	Location string `json:"location,omitempty"`
-	// Truncated reports that the body (body=1) hit MaxBodySize, either on the
-	// wire or after decoding.
+	// Truncated reports that the body (body=1) is incomplete: it hit
+	// MaxBodySize, either on the wire or after decoding, or its transfer broke
+	// off (BodyError).
 	Truncated bool `json:"truncated"`
 	// MaxBodySize is the configured body cap in bytes; 0 means unlimited.
 	MaxBodySize int64 `json:"maxBodySize"`
@@ -1696,6 +1745,12 @@ type inspectResponse struct {
 	// that could not be decoded. Body then holds only what was decoded — never
 	// the raw compressed bytes.
 	DecodeError bool `json:"decodeError,omitempty"`
+	// BodyError says why the transfer of the body (body=1) broke off after the
+	// headers had arrived. Body then holds what came before that.
+	BodyError *proxyError `json:"bodyError,omitempty"`
+	// InvalidUTF8 reports that the body (body=1) is not UTF-8 — usually a page
+	// in ISO-8859-1 or windows-1252. Each such byte reads U+FFFD in Body.
+	InvalidUTF8 bool `json:"invalidUtf8,omitempty"`
 	// Error is only set with diag=1, when the upstream request failed. The
 	// response is then HTTP 200 with Status 0, so the caller gets the error
 	// class and — for tls_error — the certificate details in one object.
@@ -2633,8 +2688,45 @@ func doTraced(ctx context.Context, client *http.Client, method, target string, b
 		tweak(req)
 	}
 	attachTargetAuth(req)
-	resp, err = client.Do(req)
+	resp, err = roundTrip(client, req)
 	return resp, ct, start, err
+}
+
+// roundTrip sends exactly one request through client's transport.
+//
+// Not client.Do: for a 301/302/303/307/308 it parses the first Location value
+// itself, before it asks CheckRedirect, and turns one it cannot parse
+// ("/100%-sale") into an error — the response is lost, although the redirect
+// is just what the caller wants to see. The proxy handles every Location
+// itself (lastLocation, resolveRedirect).
+//
+// What client.Do adds and the callers rely on is kept: errors arrive as
+// *url.Error with method and URL (never userinfo), and a plain HTTP answer to
+// a TLS handshake becomes http.ErrSchemeMismatch. Its Timeout and Jar are not
+// used: every request carries a deadline on its context.
+//
+// A status below 200 is an error too. The transport handles real 1xx answers,
+// so what is left is a 101 nobody asked for or a broken server's "099", which
+// http.ResponseWriter refuses with a panic.
+func roundTrip(client *http.Client, req *http.Request) (*http.Response, error) {
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport // as http.Client does; tests only
+	}
+	resp, err := transport.RoundTrip(req)
+	if err == nil && resp.StatusCode < 200 {
+		resp.Body.Close()
+		err = fmt.Errorf("upstream answered with the invalid final status %d", resp.StatusCode)
+	}
+	if err != nil {
+		var recordErr tls.RecordHeaderError
+		if errors.As(err, &recordErr) && string(recordErr.RecordHeader[:]) == "HTTP/" {
+			err = http.ErrSchemeMismatch
+		}
+		op := req.Method[:1] + strings.ToLower(req.Method[1:])
+		return nil, &url.Error{Op: op, URL: req.URL.Redacted(), Err: err}
+	}
+	return resp, nil
 }
 
 // newUpstreamRequest builds an upstream request with the browser's headers
@@ -2661,6 +2753,9 @@ func isHeadRefused(status int) bool {
 	return status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented
 }
 
+// maxEncodingProbe caps how long /inspect?body=1 waits for probeContentEncoding.
+const maxEncodingProbe = 5 * time.Second
+
 // probeContentEncoding asks the target with a HEAD — carrying the browser's
 // full Accept-Encoding — which Content-Encoding it really prefers (br, zstd,
 // …). The body GET that follows only accepts what the stdlib can decode, so
@@ -2672,7 +2767,7 @@ func probeContentEncoding(ctx context.Context, client *http.Client, target strin
 		return ""
 	}
 	attachTargetAuth(req)
-	resp, err := client.Do(req)
+	resp, err := roundTrip(client, req)
 	if err != nil {
 		return ""
 	}
@@ -2702,6 +2797,9 @@ func inspectHandler(cfg *config, client *http.Client) http.Handler {
 			return
 		}
 		target := auth.target
+		if auth.creds != nil {
+			w.Header().Set("Cache-Control", "no-store") // private data, as on /proxy (AUTH-10)
+		}
 		// Carried to the dialer and the TLS probe (see proxyHandler), and to
 		// every upstream request: userinfo credentials (AUTH-13) go only to
 		// the start URL's origin and never with a method override.
@@ -2728,7 +2826,11 @@ func inspectHandler(cfg *config, client *http.Client) http.Handler {
 		// The HEAD runs untraced: the reported timing and IP belong to the GET.
 		var serverContentEncoding string
 		if includeBody {
-			serverContentEncoding = probeContentEncoding(ctx, client, target.String(), r)
+			// On a budget of its own: a target that never answers HEAD must
+			// not use up the time of the GET.
+			probeCtx, cancelProbe := context.WithTimeout(ctx, min(cfg.requestTimeout/3, maxEncodingProbe))
+			serverContentEncoding = probeContentEncoding(probeCtx, client, target.String(), r)
+			cancelProbe()
 		}
 
 		// HEAD unless the body (or a headers-only GET) is wanted. For body
@@ -2838,6 +2940,8 @@ func inspectHandler(cfg *config, client *http.Client) http.Handler {
 			Truncated:   body.truncated,
 			MaxBodySize: cfg.maxResponseBytes,
 			DecodeError: body.decodeError,
+			BodyError:   body.bodyError(ctx),
+			InvalidUTF8: body.invalidUTF8,
 		}
 
 		writeCORSHeaders(w, r, cfg)
@@ -2984,8 +3088,10 @@ func trimPartialUTF8(b []byte) []byte {
 type cappedBody struct {
 	data        []byte // decoded text — never raw compressed bytes
 	rawSize     int    // bytes read off the wire, before decoding
-	truncated   bool   // the wire bytes or the decoded text hit the cap
+	truncated   bool   // the wire bytes or the decoded text hit the cap, or readErr
 	decodeError bool   // the Content-Encoding could not be decoded; data is what was
+	invalidUTF8 bool   // data is not UTF-8 text; JSON replaces the bytes with U+FFFD
+	readErr     error  // the transfer broke off (abort, timeout); data is what arrived
 }
 
 // knownContentCodings holds the registered compressing or encrypting content
@@ -3028,14 +3134,16 @@ func contentCodings(field string) []string {
 //     otherwise they get the same treatment as an undecodable coding.
 //
 // A stream that breaks off midway keeps what was decoded, also with
-// decodeError — unless the cap cut the wire bytes, which ends every decoder
-// early and is truncation, not corruption.
+// decodeError — unless the wire bytes were cut, by the cap or by a failed
+// transfer (readErr), which ends every decoder early and is truncation, not
+// corruption.
 func readDecodedBody(r io.Reader, encoding string, limit int64) cappedBody {
 	raw, rawTruncated, err := readCapped(r, limit)
 	if err != nil {
 		log.Printf("warn: error reading upstream body: %v", err)
 	}
-	body := cappedBody{data: raw, rawSize: len(raw), truncated: rawTruncated}
+	rawTruncated = rawTruncated || err != nil
+	body := cappedBody{data: raw, rawSize: len(raw), truncated: rawTruncated, readErr: err}
 
 	codings := contentCodings(encoding)
 	if len(codings) > 0 && len(raw) > 0 {
@@ -3057,7 +3165,7 @@ func readDecodedBody(r io.Reader, encoding string, limit int64) cappedBody {
 			body.data, body.decodeError = nil, true
 		case dec == nil && !known:
 			// Unregistered token: plain text mislabelled, or binary. A cut
-			// through a multi-byte character at the cap is not binary.
+			// through a multi-byte character is not binary.
 			check := raw
 			if rawTruncated {
 				check = trimPartialUTF8(raw)
@@ -3080,10 +3188,27 @@ func readDecodedBody(r io.Reader, encoding string, limit int64) cappedBody {
 		}
 	}
 
+	if body.readErr != nil {
+		body.decodeError = false // the broken transfer is the reason
+	}
 	if body.truncated {
 		body.data = trimPartialUTF8(body.data)
 	}
+	check := body.data
+	if body.decodeError {
+		check = trimPartialUTF8(check) // the decoder may have stopped inside a character
+	}
+	body.invalidUTF8 = !utf8.Valid(check)
 	return body
+}
+
+// bodyError is the error object for a body whose transfer broke off, or nil.
+// ctx is the context of the request the body belongs to.
+func (b *cappedBody) bodyError(ctx context.Context) *proxyError {
+	if b.readErr == nil {
+		return nil
+	}
+	return upstreamFailure(ctx, b.readErr)
 }
 
 // -----------------------------------------------------------------------
@@ -3104,6 +3229,13 @@ func lastLocation(h http.Header) string {
 	return vals[len(vals)-1]
 }
 
+// escapeQuerySpaces writes a literal space in u's query as "%20", as browsers
+// do. net/url keeps the query verbatim, and "GET /?q=a b HTTP/1.1" is a
+// malformed request line that strict servers answer with 400.
+func escapeQuerySpaces(u *url.URL) {
+	u.RawQuery = strings.ReplaceAll(u.RawQuery, " ", "%20")
+}
+
 // resolveRedirect resolves a Location value against the URL that returned it
 // (RFC 3986 §5.2, which url.ResolveReference implements). Userinfo is dropped,
 // like the PHP proxy does, and only http/https targets are accepted.
@@ -3114,6 +3246,7 @@ func resolveRedirect(base *url.URL, loc string) (*url.URL, error) {
 	}
 	next := base.ResolveReference(ref)
 	next.User = nil
+	escapeQuerySpaces(next)
 	if next.Scheme != "http" && next.Scheme != "https" {
 		return nil, errUnsupportedRedirectScheme
 	}
@@ -3181,14 +3314,22 @@ type pageResponse struct {
 	TransferSize    int                 `json:"transferSize"`
 	ContentEncoding string              `json:"contentEncoding"`
 	Error           *proxyError         `json:"error"`
-	// Truncated reports that the body hit MaxBodySize, on the wire or after
-	// decoding; HTML then ends at the cap (on a UTF-8 boundary).
+	// Truncated reports that the body is incomplete: it hit MaxBodySize, on the
+	// wire or after decoding, or its transfer broke off (BodyError). HTML then
+	// ends there (on a UTF-8 boundary).
 	Truncated bool `json:"truncated"`
 	// MaxBodySize is the configured body cap in bytes; 0 means unlimited.
 	MaxBodySize int64 `json:"maxBodySize"`
 	// DecodeError reports a Content-Encoding that could not be decoded. HTML
 	// then holds only what was decoded — never the raw compressed bytes.
 	DecodeError bool `json:"decodeError,omitempty"`
+	// BodyError says why the transfer of the final page broke off after its
+	// headers had arrived. HTML then holds what came before that, and Error
+	// stays null: the page was reached.
+	BodyError *proxyError `json:"bodyError,omitempty"`
+	// InvalidUTF8 reports that the page is not UTF-8 — usually ISO-8859-1 or
+	// windows-1252. Each such byte reads U+FFFD in HTML.
+	InvalidUTF8 bool `json:"invalidUtf8,omitempty"`
 }
 
 // formatRawHeaders renders response headers as a raw string (one per line),
@@ -3270,11 +3411,15 @@ func chainStop(code, reason, message string) *proxyError {
 }
 
 // traceRedirectChain follows redirect hops via HEAD requests, recording
-// timing, IP, headers, status and the certificate summary for each 3xx hop.
-// A server that refuses HEAD (405/501) is asked again with GET, whose body is
-// closed unread. Returns the chain, the final URL (which may be the original
-// URL if no redirects occurred) and — when the chain stopped early — why. The
-// last hop then carries the error.
+// timing, IP, headers, status and the certificate summary for each hop with a
+// Location. A server that refuses HEAD (405/501) is asked again with GET, whose
+// body is closed unread. Returns the chain, the final URL (which may be the
+// original URL if no redirects occurred), that URL's Content-Encoding and —
+// when the chain stopped early — why. The last hop then carries the error.
+//
+// The requests carry the browser's full Accept-Encoding, so finalEncoding is
+// what the server really prefers (br, zstd, …). The caller's body GET only
+// accepts what the stdlib can decode, so its own header would hide that.
 //
 // The parent context carries the overall budget for the /page request. Each hop
 // additionally gets its own per-request timeout, but the parent deadline always
@@ -3284,7 +3429,7 @@ func chainStop(code, reason, message string) *proxyError {
 // Whether the chain may reach --allow-local targets is read from parent
 // (localStartFrom): a public start never redirects into one.
 func traceRedirectChain(parent context.Context, client *http.Client, startURL string, browserReq *http.Request,
-	maxHops int, cfg *config) (hops []pageHop, finalURL string, fail *hopFailure) {
+	maxHops int, cfg *config) (hops []pageHop, finalURL, finalEncoding string, fail *hopFailure) {
 	visited := make(map[string]bool)
 	localStart := localStartFrom(parent)
 
@@ -3297,7 +3442,7 @@ func traceRedirectChain(parent context.Context, client *http.Client, startURL st
 	current, err := url.Parse(startURL)
 	if err != nil {
 		stop(1, startURL, nil, "bad_request", "", "invalid URL")
-		return hops, startURL, fail
+		return hops, startURL, "", fail
 	}
 
 	for i := 0; ; i++ {
@@ -3369,14 +3514,12 @@ func traceRedirectChain(parent context.Context, client *http.Client, startURL st
 		hop.RawHeaders = rawHeaderBlock(resp)
 		setHopCert(&hop, resp.TLS, time.Now())
 
-		// Only record redirect hops (3xx). The final non-redirect hop is
-		// handled by the caller (pageHandler) which does a GET with body.
-		if resp.StatusCode < 300 || resp.StatusCode >= 400 {
-			break
-		}
+		// Only record hops that lead on. The final one — also a 3xx without a
+		// Location (300, 304, a misconfigured 302) — is handled by the caller
+		// (pageHandler), which does a GET with body.
 		loc := lastLocation(resp.Header)
-		if loc == "" {
-			hops = append(hops, hop)
+		if resp.StatusCode < 300 || resp.StatusCode >= 400 || loc == "" {
+			finalEncoding = resp.Header.Get("Content-Encoding")
 			break
 		}
 		next, err := resolveRedirect(current, loc)
@@ -3409,7 +3552,7 @@ func traceRedirectChain(parent context.Context, client *http.Client, startURL st
 		current = next
 	}
 
-	return hops, current.String(), fail
+	return hops, current.String(), finalEncoding, fail
 }
 
 // pageHandler returns an http.Handler for the /page endpoint.
@@ -3425,6 +3568,9 @@ func pageHandler(cfg *config, client *http.Client) http.Handler {
 			return
 		}
 		target := auth.target
+		if auth.creds != nil {
+			w.Header().Set("Cache-Control", "no-store") // private data, as on /proxy (AUTH-10)
+		}
 		// Carried to the redirect tracer, the dialer and the TLS probe (see
 		// proxyHandler), and the userinfo credentials to every upstream
 		// request (see inspectHandler).
@@ -3441,7 +3587,7 @@ func pageHandler(cfg *config, client *http.Client) http.Handler {
 
 		// ---- Phase 1: Trace redirect chain --------------------------------
 		const maxRedirects = 20
-		hops, finalURL, fail := traceRedirectChain(reqCtx, client, rawTarget, r, maxRedirects, cfg)
+		hops, finalURL, serverContentEncoding, fail := traceRedirectChain(reqCtx, client, rawTarget, r, maxRedirects, cfg)
 
 		// The chain ended with an error: report it with its real code. The
 		// final GET is skipped — there is no trustworthy URL to fetch.
@@ -3471,15 +3617,7 @@ func pageHandler(cfg *config, client *http.Client) http.Handler {
 			final = target
 		}
 
-		// ---- Phase 2: HEAD probe for true Content-Encoding ----------------
-		var serverContentEncoding string
-		{
-			ctx, cancel := context.WithTimeout(reqCtx, cfg.requestTimeout)
-			serverContentEncoding = probeContentEncoding(ctx, client, finalURL, r)
-			cancel()
-		}
-
-		// ---- Phase 3: GET final page with body ----------------------------
+		// ---- Phase 2: GET final page with body ----------------------------
 		ctx, cancel := context.WithTimeout(reqCtx, cfg.requestTimeout)
 		defer cancel()
 
@@ -3514,9 +3652,10 @@ func pageHandler(cfg *config, client *http.Client) http.Handler {
 
 		// Transfer size = raw compressed bytes received from upstream. Prefer
 		// the upstream Content-Length, but only when it is a sane value — it is
-		// attacker-controlled and would otherwise land in the JSON verbatim.
+		// attacker-controlled and would otherwise land in the JSON verbatim —
+		// and only when the transfer did not break off before that.
 		transferSize := body.rawSize
-		if cl := resp.Header.Get("Content-Length"); cl != "" {
+		if cl := resp.Header.Get("Content-Length"); cl != "" && body.readErr == nil {
 			if n, convErr := strconv.Atoi(cl); convErr == nil && n >= 0 {
 				transferSize = n
 			}
@@ -3535,7 +3674,7 @@ func pageHandler(cfg *config, client *http.Client) http.Handler {
 		for k, v := range resp.Header {
 			hdrs[k] = v
 		}
-		// Restore true Content-Encoding from HEAD probe.
+		// Restore the true Content-Encoding the tracer saw.
 		if serverContentEncoding != "" {
 			hdrs["Content-Encoding"] = []string{serverContentEncoding}
 		}
@@ -3582,6 +3721,8 @@ func pageHandler(cfg *config, client *http.Client) http.Handler {
 			Truncated:       body.truncated,
 			MaxBodySize:     cfg.maxResponseBytes,
 			DecodeError:     body.decodeError,
+			BodyError:       body.bodyError(ctx),
+			InvalidUTF8:     body.invalidUTF8,
 		}
 
 		writeCORSHeaders(w, r, cfg)
@@ -4816,7 +4957,8 @@ func newUpstreamClient(cfg *config) *http.Client {
 		// Location, /proxy reports it as X-Upstream-Location or follows it
 		// itself with follow=1 — and must pass the SSRF pre-check before it
 		// is requested. The browser is never left to follow one (see
-		// forwardsResponseHeader).
+		// forwardsResponseHeader). roundTrip already uses the transport
+		// directly; this keeps a stray client.Do from following one.
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
