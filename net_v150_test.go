@@ -245,3 +245,63 @@ func TestSSRF_OwnAddressRedirect(t *testing.T) {
 		}
 	}
 }
+
+// -----------------------------------------------------------------------
+// Response header cap (F40)
+// -----------------------------------------------------------------------
+
+func TestResponseHeaderCap(t *testing.T) {
+	line := strings.Repeat("<", 4000)
+	for _, tc := range []struct {
+		name  string
+		h2    bool
+		lines int
+		ok    bool
+	}{
+		{"http1 large but legal", false, 50, true},
+		{"http2 large but legal", true, 50, true},
+		{"http1 too large", false, 80, false},
+		{"http2 too large", true, 80, false},
+		{"http2 bomb", true, 2000, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				for i := 0; i < tc.lines; i++ {
+					w.Header().Add("X-Bomb", line)
+				}
+			}))
+			cfg := testCfg(t, nil)
+			if tc.h2 {
+				srv.EnableHTTP2 = true
+				srv.StartTLS()
+				cfg.rootCAs = srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+			} else {
+				srv.Start()
+			}
+			defer srv.Close()
+
+			if tc.ok {
+				rr := doInspect(t, cfg, srv.URL+"/", "")
+				if got := decodeInspect(t, rr); rr.Code != http.StatusOK || len(got.Headers["X-Bomb"]) != tc.lines {
+					t.Fatalf("status %d, %d header lines, want 200 with %d", rr.Code, len(got.Headers["X-Bomb"]), tc.lines)
+				}
+				return
+			}
+			for path, rr := range map[string]*httptest.ResponseRecorder{
+				"/inspect": doInspect(t, cfg, srv.URL+"/", ""),
+				"/proxy":   doProxy(t, cfg, http.MethodGet, srv.URL+"/", "", nil),
+			} {
+				if pe := decodeProxyError(t, rr); rr.Code != http.StatusBadGateway || pe.Error != "upstream_error" {
+					t.Errorf("%s: %d %+v, want 502 upstream_error", path, rr.Code, pe)
+				}
+				if rr.Body.Len() > 1000 {
+					t.Errorf("%s: %d bytes of JSON", path, rr.Body.Len())
+				}
+			}
+			rr := doPage(t, cfg, srv.URL+"/", "")
+			if p := decodePage(t, rr); p.Error == nil || p.Error.Error != "upstream_error" || rr.Body.Len() > 4000 {
+				t.Errorf("/page: error %+v, %d bytes of JSON, want upstream_error", p.Error, rr.Body.Len())
+			}
+		})
+	}
+}

@@ -4963,6 +4963,16 @@ func (t *localSplitTransport) CloseIdleConnections() {
 	t.public.CloseIdleConnections()
 }
 
+// maxResponseHeaderBytes caps the header block of one upstream response, for
+// HTTP/1.1 and HTTP/2 alike; a larger one fails the request (upstream_error).
+// --max-mb covers bodies only, and Go's default of 10 MB per response would
+// let a hostile target fill memory: /inspect and /page copy every header into
+// JSON, where one byte can take six, and /page does so for up to 21 hops.
+// With 256 KiB — also Chrome's limit, so no working site exceeds it — a whole
+// /page chain keeps at most about 6 MB of headers (36 MB of JSON), less than
+// one body at the default --max-mb.
+const maxResponseHeaderBytes = 256 << 10
+
 // newUpstreamTransport builds one upstream transport (see newUpstreamClient).
 func newUpstreamTransport(cfg *config) *http.Transport {
 	dialer := &net.Dialer{
@@ -4974,12 +4984,13 @@ func newUpstreamTransport(cfg *config) *http.Transport {
 	transport := &http.Transport{
 		// localGuard enforces --allow-local and, without it, is the plain
 		// dialer.DialContext (see its documentation).
-		DialContext:           localGuard(cfg, dialer),
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: cfg.requestTimeout,
-		MaxIdleConns:          50,
-		IdleConnTimeout:       60 * time.Second,
-		ForceAttemptHTTP2:     true,
+		DialContext:            localGuard(cfg, dialer),
+		TLSHandshakeTimeout:    10 * time.Second,
+		ResponseHeaderTimeout:  cfg.requestTimeout,
+		MaxResponseHeaderBytes: maxResponseHeaderBytes,
+		MaxIdleConns:           50,
+		IdleConnTimeout:        60 * time.Second,
+		ForceAttemptHTTP2:      true,
 		// Fresh connection per request — accurate httptrace timing and IP.
 		// Security: whether a connection may reach an --allow-local target
 		// depends on the request that dialled it (localStartFrom); a pooled
