@@ -1615,8 +1615,7 @@ used as the release text when present, followed by GitHub's generated list of
 changes. Download and test the binaries from the draft, then publish it.
 
 Every action in the workflow is pinned to a full commit SHA (a test enforces
-this). The pins are updated by hand as long as pull requests are disabled in
-this repository; `.github/dependabot.yml` only takes effect with them. The Go version
+this). The pins are updated by hand. The Go version
 of a release is at least the one in the `go` line of `go.mod`, so raise that
 line for a Go security release.
 
@@ -1921,8 +1920,7 @@ renamed, removed or retyped.
   *Correction:* earlier entries say this pin resolves to the newest patch
   "automatically". It can be any 1.27.x the CI runner already has; what
   guarantees 1.27.5 or newer is the `go` line in `go.mod`.
-- All GitHub Actions are pinned to full commit SHAs. They are updated by hand; a
-  Dependabot configuration is included, but needs pull requests to be enabled.
+- All GitHub Actions are pinned to full commit SHAs and updated by hand.
 - `gofmt`, `go vet`, `staticcheck`, `govulncheck`, `go test -race` and
   cross-compilation for all release targets pass. The tests ran on Linux; the
   Windows, macOS and BSD binaries were only compiled and checked with `go vet`.
