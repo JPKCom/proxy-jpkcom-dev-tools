@@ -1363,6 +1363,10 @@ func (ct *connTrace) remoteIP() string {
 // limit the PHP proxy's fetchUrl uses.
 const maxProxyRedirects = 5
 
+// uploadGrace is how much longer than the upstream request /proxy waits for the
+// client to send a POST body.
+const uploadGrace = time.Second
+
 // isFollowableRedirect reports a status whose Location /proxy follows. 300 and
 // 304 carry no single target to go to; they are returned as they are.
 func isFollowableRedirect(status int) bool {
@@ -1437,7 +1441,20 @@ func proxyHandler(cfg *config, client *http.Client) http.Handler {
 		// Only POST forwards the browser's body; GET and HEAD send none.
 		var attachBody func(*http.Request)
 		if r.Method == http.MethodPost {
-			attachBody = func(req *http.Request) { req.Body = r.Body }
+			// The length goes with it: without one, net/http sends the body
+			// chunked, which some servers refuse. -1 (a chunked request) stays
+			// unknown.
+			attachBody = func(req *http.Request) { req.Body, req.ContentLength = r.Body, r.ContentLength }
+
+			// A client that announces a body and stops sending would hold
+			// this handler for ever: the transport returns only when its read
+			// of r.Body does, whatever ctx says. The margin lets ctx expire
+			// first, so the answer is a timeout and not a cancelled request.
+			// Not reset here — net/http drains the rest of the body after the
+			// handler and sets its own deadline before the next request on
+			// the connection. An error means the writer has no deadline (a
+			// test's recorder).
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(cfg.requestTimeout + uploadGrace))
 		}
 
 		current := target
