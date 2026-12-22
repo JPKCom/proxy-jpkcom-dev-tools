@@ -936,16 +936,16 @@ func TestV150_UserinfoResponsesAreNotStored(t *testing.T) {
 func TestV150_EmptyPostLeavesTheConnectionUsable(t *testing.T) {
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
-			w.(http.Flusher).Flush() // no Content-Length: the buffered branch
-			w.Write(make([]byte, 16<<20))
+			w.(http.Flusher).Flush()     // no Content-Length: the buffered branch
+			w.Write(make([]byte, 8<<20)) // more than the socket buffers hold
 			return
 		}
 		io.WriteString(w, "small")
 	}))
 	defer target.Close()
 	cfg := testCfg(t, nil)
-	cfg.requestTimeout = 400 * time.Millisecond
-	cfg.maxResponseBytes = 32 << 20
+	cfg.requestTimeout = 1500 * time.Millisecond // enough to buffer 8 MB with -race
+	cfg.maxResponseBytes = 16 << 20
 	srv := v150Server(t, cfg)
 
 	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
