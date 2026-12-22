@@ -46,6 +46,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -5511,6 +5512,199 @@ func bannerLines(b bannerInfo) []string {
 }
 
 // -----------------------------------------------------------------------
+// DNS servers (--dns)
+// -----------------------------------------------------------------------
+
+// parseDNSServers parses --dns: a comma-separated list of servers, or "system"
+// for the operating system's resolver (nil servers). Port 53 is added where
+// none is given. A value that could never answer a query is an error, because
+// every request would otherwise fail later with dns_error. warnings are banner
+// lines for values that are valid but look like a mistake.
+//
+// Everything that worked before v1.5.0 still does, including host names
+// (looked up through the system resolver), service names as port and ":53"
+// for this machine.
+func parseDNSServers(raw string) (servers, warnings []string, err error) {
+	if strings.EqualFold(strings.TrimSpace(raw), "system") {
+		return nil, nil, nil
+	}
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		host, port, err := net.SplitHostPort(entry)
+		server := entry
+		if err != nil {
+			// No port. An IPv6 address may come with or without brackets.
+			host, port = entry, "53"
+			if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+				host = host[1 : len(host)-1]
+			}
+			if host == "" {
+				return nil, nil, fmt.Errorf("--dns entry %q: the address is missing", entry)
+			}
+			server = net.JoinHostPort(host, port)
+		}
+		if n, err := net.LookupPort("udp", port); err != nil || n < 1 {
+			return nil, nil, fmt.Errorf("--dns entry %q: the port must be a number between 1 and 65535", entry)
+		}
+		// netip accepts a zone (fe80::1%eth0), which a link-local server needs.
+		if _, err := netip.ParseAddr(host); err != nil && host != "" {
+			// Underscores are no host name syntax, but container networks
+			// use and resolve them.
+			name := normHost(host)
+			if !validHostName(strings.ReplaceAll(name, "_", "a")) {
+				return nil, nil, fmt.Errorf("--dns entry %q: not an IP address or host name (e.g. \"9.9.9.9\", \"9.9.9.9:53\", \"[2620:fe::fe]:53\")", entry)
+			}
+			if name != "localhost" && !strings.Contains(name, ".") {
+				warnings = append(warnings, fmt.Sprintf("--dns %q is used as the host name of a DNS server (for the DNS of the operating system pass exactly --dns system)", entry))
+			}
+		}
+		servers = append(servers, server)
+	}
+	if len(servers) == 0 {
+		return nil, nil, errors.New("--dns requires at least one server or \"system\"")
+	}
+	return servers, warnings, nil
+}
+
+// dnsServerWait is how long one of several DNS servers may take before the
+// next one is asked.
+const dnsServerWait = 2 * time.Second
+
+// dnsFailover is the Dial hook of the --dns resolver. All queries go to one
+// server until it fails; then the next one takes over, in list order, and
+// stays. Go's resolver sends the A and AAAA queries at the same time and, with
+// a single nameserver in resolv.conf, tries each only twice — so rotating
+// through the servers on every query, as up to v1.4.1, kept hitting a dead one.
+//
+// A failure is a dial or read error, a timeout, or an answer that is an error
+// of the server (SERVFAIL, REFUSED, …). A UDP dial never fails for a silent
+// server, so the connection itself has to be watched (dnsWatch).
+type dnsFailover struct {
+	servers []string
+	wait    time.Duration
+	// cur counts failovers and only ever grows; cur modulo len(servers) is
+	// the current server.
+	cur atomic.Uint64
+}
+
+// newDNSResolver returns a resolver that asks servers ("host:port", at least
+// one), giving each of several at most wait per query.
+func newDNSResolver(servers []string, wait time.Duration) *net.Resolver {
+	f := &dnsFailover{servers: servers, wait: wait}
+	return &net.Resolver{PreferGo: true, Dial: f.dial}
+}
+
+// failed moves on from the server that was current at count seen. Concurrent
+// queries that failed on the same server move on once, not twice, which would
+// skip a healthy one; a late failure of an earlier server changes nothing.
+func (f *dnsFailover) failed(seen uint64) {
+	f.cur.CompareAndSwap(seen, seen+1)
+}
+
+// limit caps deadline at wait from now. With a single server there is nobody
+// to move on to, so it keeps the resolver's own timeout.
+func (f *dnsFailover) limit(deadline time.Time) time.Time {
+	if len(f.servers) < 2 {
+		return deadline
+	}
+	if latest := time.Now().Add(f.wait); deadline.IsZero() || deadline.After(latest) {
+		return latest
+	}
+	return deadline
+}
+
+// dial connects to the current server, whatever server Go's resolver asks for
+// (that one comes from resolv.conf). A server that cannot even be dialled —
+// TCP, or no route to it — is replaced at once.
+func (f *dnsFailover) dial(ctx context.Context, network, _ string) (net.Conn, error) {
+	var lastErr error
+	for range f.servers {
+		seen := f.cur.Load()
+		dialer := net.Dialer{Deadline: f.limit(time.Time{})}
+		conn, err := dialer.DialContext(ctx, network, f.servers[seen%uint64(len(f.servers))])
+		if err == nil {
+			w := dnsWatch{f: f, seen: seen}
+			switch c := conn.(type) {
+			case *net.UDPConn:
+				return &dnsUDPConn{UDPConn: c, watch: w}, nil
+			case *net.TCPConn:
+				return &dnsTCPConn{TCPConn: c, watch: w}, nil
+			}
+			return conn, nil
+		}
+		lastErr = err
+		if errors.Is(ctx.Err(), context.Canceled) {
+			break // the caller gave up; that says nothing about the server
+		}
+		f.failed(seen)
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+// dnsWatch reports the failure of one DNS exchange to its dnsFailover.
+type dnsWatch struct {
+	f    *dnsFailover
+	seen uint64 // f.cur when the connection was made
+}
+
+// result looks at what a read returned: b is the data, rcodeAt the index in b
+// of the header byte whose low half is the response code.
+func (w dnsWatch) result(b []byte, rcodeAt int, err error) {
+	if err != nil {
+		w.f.failed(w.seen)
+		return
+	}
+	if rcodeAt >= 0 && rcodeAt < len(b) {
+		// 0 is success, 3 "no such name": a proper answer both.
+		if rcode := b[rcodeAt] & 0x0f; rcode != 0 && rcode != 3 {
+			w.f.failed(w.seen)
+		}
+	}
+}
+
+// dnsUDPConn embeds *net.UDPConn, not net.Conn: Go's resolver recognises UDP
+// by the net.PacketConn methods and would speak TCP framing otherwise.
+type dnsUDPConn struct {
+	*net.UDPConn
+	watch dnsWatch
+}
+
+func (c *dnsUDPConn) SetDeadline(t time.Time) error {
+	return c.UDPConn.SetDeadline(c.watch.f.limit(t))
+}
+
+func (c *dnsUDPConn) Read(b []byte) (int, error) {
+	n, err := c.UDPConn.Read(b)
+	c.watch.result(b[:n], 3, err)
+	return n, err
+}
+
+// dnsTCPConn is the same for TCP (truncated answers, "options use-vc"). The
+// message follows a two-byte length and may arrive in pieces.
+type dnsTCPConn struct {
+	*net.TCPConn
+	watch dnsWatch
+	off   int // bytes read so far
+}
+
+func (c *dnsTCPConn) SetDeadline(t time.Time) error {
+	return c.TCPConn.SetDeadline(c.watch.f.limit(t))
+}
+
+func (c *dnsTCPConn) Read(b []byte) (int, error) {
+	n, err := c.TCPConn.Read(b)
+	c.watch.result(b[:n], 2+3-c.off, err)
+	c.off += n
+	return n, err
+}
+
+// -----------------------------------------------------------------------
 // Entry point
 // -----------------------------------------------------------------------
 
@@ -5554,6 +5748,10 @@ func main() {
 		log.Fatalf("fatal: %v", err)
 	}
 	origins := start.origins
+	dnsServers, dnsWarnings, err := parseDNSServers(*rawDNS)
+	if err != nil {
+		log.Fatalf("fatal: %v", err)
+	}
 
 	// ---- Session token: new per start, or from --token-file ---------------
 	var token string
@@ -5568,37 +5766,11 @@ func main() {
 	}
 
 	// ---- Build DNS resolver -----------------------------------------------
-	var resolver *net.Resolver
-	var dnsLabel string
-	if strings.EqualFold(strings.TrimSpace(*rawDNS), "system") {
-		resolver = net.DefaultResolver
-		dnsLabel = "system"
-	} else {
-		var dnsServers []string
-		for _, s := range strings.Split(*rawDNS, ",") {
-			s = strings.TrimSpace(s)
-			if s != "" {
-				// Ensure host:port format.
-				if _, _, err := net.SplitHostPort(s); err != nil {
-					s = net.JoinHostPort(s, "53")
-				}
-				dnsServers = append(dnsServers, s)
-			}
-		}
-		if len(dnsServers) == 0 {
-			log.Fatal("fatal: --dns requires at least one server or \"system\"")
-		}
+	resolver := net.DefaultResolver
+	dnsLabel := "system"
+	if dnsServers != nil {
+		resolver = newDNSResolver(dnsServers, dnsServerWait)
 		dnsLabel = strings.Join(dnsServers, ", ")
-		var dnsIndex atomic.Uint64
-		resolver = &net.Resolver{
-			PreferGo: true,
-			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				// Round-robin across configured servers.
-				idx := int(dnsIndex.Add(1)-1) % len(dnsServers)
-				var d net.Dialer
-				return d.DialContext(ctx, network, dnsServers[idx])
-			},
-		}
 	}
 
 	cfg := &config{
@@ -5652,7 +5824,7 @@ func main() {
 		origins:      origins,
 		allowAnyHost: cfg.allowAnyHost,
 		allowLocal:   cfg.allowLocal,
-		warnings:     start.warnings,
+		warnings:     append(start.warnings, dnsWarnings...),
 	}) {
 		fmt.Println(line)
 	}

@@ -7,12 +7,19 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // -----------------------------------------------------------------------
@@ -303,5 +310,338 @@ func TestResponseHeaderCap(t *testing.T) {
 				t.Errorf("/page: error %+v, %d bytes of JSON, want upstream_error", p.Error, rr.Body.Len())
 			}
 		})
+	}
+}
+
+// -----------------------------------------------------------------------
+// DNS servers: failover and --dns syntax (F44, F46)
+// -----------------------------------------------------------------------
+
+// dnsStub is a DNS server on one loopback port, UDP and TCP.
+type dnsStub struct {
+	addr     string
+	udp, tcp atomic.Int32 // queries seen
+	// silent drops UDP queries (and accepts TCP without answering);
+	// truncate answers UDP with the TC flag, so the client asks over TCP;
+	// rcode is the response code.
+	silent, truncate atomic.Bool
+	rcode            atomic.Int32
+}
+
+func newDNSStub(t *testing.T) *dnsStub {
+	t.Helper()
+	s := &dnsStub{}
+	var pc net.PacketConn
+	var ln net.Listener
+	for i := 0; ; i++ { // the same port for both protocols
+		var err error
+		if pc, err = net.ListenPacket("udp", "127.0.0.1:0"); err != nil {
+			t.Fatal(err)
+		}
+		if ln, err = net.Listen("tcp", pc.LocalAddr().String()); err == nil {
+			break
+		}
+		pc.Close()
+		if i == 20 {
+			t.Fatal(err)
+		}
+	}
+	s.addr = pc.LocalAddr().String()
+	t.Cleanup(func() { pc.Close(); ln.Close() })
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			s.udp.Add(1)
+			if !s.silent.Load() {
+				_, _ = pc.WriteTo(s.answer(buf[:n], s.truncate.Load()), from)
+			}
+		}
+	}()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { c.Close() })
+			go func() {
+				var size [2]byte
+				if _, err := io.ReadFull(c, size[:]); err != nil {
+					return
+				}
+				q := make([]byte, binary.BigEndian.Uint16(size[:]))
+				if _, err := io.ReadFull(c, q); err != nil {
+					return
+				}
+				s.tcp.Add(1)
+				if s.silent.Load() {
+					return // the connection stays open
+				}
+				a := s.answer(q, false)
+				_, _ = c.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(a))), a...))
+			}()
+		}
+	}()
+	return s
+}
+
+// answer echoes the question; an A query gets 127.0.0.1, AAAA no record.
+func (s *dnsStub) answer(q []byte, truncated bool) []byte {
+	end := 12
+	for q[end] != 0 {
+		end += int(q[end]) + 1
+	}
+	end += 5 // root label, type, class
+	isA := binary.BigEndian.Uint16(q[end-4:]) == 1
+	rcode := byte(s.rcode.Load())
+	a := append([]byte{}, q[:end]...)
+	a[2], a[3] = 0x81, 0x80|rcode
+	copy(a[4:12], []byte{0, 1, 0, 0, 0, 0, 0, 0})
+	if truncated {
+		a[2] |= 0x02
+	} else if isA && rcode == 0 {
+		a[7] = 1
+		a = append(a, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 127, 0, 0, 1)
+	}
+	return a
+}
+
+func lookupVia(t *testing.T, r *net.Resolver) (time.Duration, error) {
+	t.Helper()
+	start := time.Now()
+	ips, err := r.LookupIPAddr(context.Background(), "site.example.")
+	if err == nil && (len(ips) != 1 || ips[0].String() != "127.0.0.1") {
+		t.Errorf("answer %v, want 127.0.0.1", ips)
+	}
+	return time.Since(start), err
+}
+
+func TestDNS_FailoverUDP(t *testing.T) {
+	const wait = 400 * time.Millisecond
+	dead, live := newDNSStub(t), newDNSStub(t)
+	dead.silent.Store(true)
+	r := newDNSResolver([]string{dead.addr, live.addr}, wait)
+
+	// A and AAAA both hit the dead server; one wait, then the live one.
+	took, err := lookupVia(t, r)
+	if err != nil || took < wait || took > 10*wait {
+		t.Fatalf("first lookup: %v after %v, want success after about %v", err, took, wait)
+	}
+	asked := dead.udp.Load()
+	for i := 0; i < 5; i++ {
+		if took, err := lookupVia(t, r); err != nil || took >= wait {
+			t.Errorf("lookup %d after the failover: %v after %v, want an immediate answer", i, err, took)
+		}
+	}
+	if n := dead.udp.Load(); n != asked {
+		t.Errorf("the dead server was asked %d more times", n-asked)
+	}
+
+	// The roles change: the resolver comes back to the first server.
+	dead.silent.Store(false)
+	live.silent.Store(true)
+	if _, err := lookupVia(t, r); err != nil {
+		t.Errorf("after the second server died: %v", err)
+	}
+	if took, err := lookupVia(t, r); err != nil || took >= wait {
+		t.Errorf("back on the first server: %v after %v", err, took)
+	}
+}
+
+// TestDNS_FirstServerPreferred: without a failure nobody else is asked.
+func TestDNS_FirstServerPreferred(t *testing.T) {
+	first, second := newDNSStub(t), newDNSStub(t)
+	r := newDNSResolver([]string{first.addr, second.addr}, dnsServerWait)
+	for i := 0; i < 3; i++ {
+		if _, err := lookupVia(t, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if first.udp.Load() != 6 || second.udp.Load() != 0 {
+		t.Errorf("queries: first %d, second %d, want 6 and 0", first.udp.Load(), second.udp.Load())
+	}
+}
+
+// TestDNS_ThreeServersTwoDead: Go tries each query only twice per lookup, so
+// one lookup may fail, but the progress is kept. A request makes two (the
+// pre-check and the dial), and therefore succeeds.
+func TestDNS_ThreeServersTwoDead(t *testing.T) {
+	const wait = 400 * time.Millisecond
+	a, b, live := newDNSStub(t), newDNSStub(t), newDNSStub(t)
+	a.silent.Store(true)
+	b.silent.Store(true)
+	r := newDNSResolver([]string{a.addr, b.addr, live.addr}, wait)
+	if _, err := lookupVia(t, r); err != nil {
+		if took, err := lookupVia(t, r); err != nil || took >= wait {
+			t.Errorf("second lookup: %v after %v, want an immediate answer from the third server", err, took)
+		}
+	}
+	if live.udp.Load() == 0 {
+		t.Error("the healthy third server was skipped")
+	}
+}
+
+func TestDNS_ConcurrentLookupsShareOneFailover(t *testing.T) {
+	const wait = 400 * time.Millisecond
+	dead, live, never := newDNSStub(t), newDNSStub(t), newDNSStub(t)
+	dead.silent.Store(true)
+	r := newDNSResolver([]string{dead.addr, live.addr, never.addr}, wait)
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		name := fmt.Sprintf("s%d.example.", i)
+		wg.Go(func() {
+			if _, err := r.LookupIPAddr(context.Background(), name); err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+		})
+	}
+	wg.Wait()
+	if n := never.udp.Load(); n != 0 {
+		t.Errorf("the healthy second server was skipped by %d queries", n)
+	}
+}
+
+// TestDNS_ServerErrorMovesOn: a server that answers SERVFAIL or REFUSED is a
+// failed server too; "no such name" is an answer.
+func TestDNS_ServerErrorMovesOn(t *testing.T) {
+	for _, rcode := range []int32{2, 5} {
+		bad, good := newDNSStub(t), newDNSStub(t)
+		bad.rcode.Store(rcode)
+		if _, err := lookupVia(t, newDNSResolver([]string{bad.addr, good.addr}, dnsServerWait)); err != nil {
+			t.Errorf("rcode %d: %v, want the second server's answer", rcode, err)
+		}
+	}
+	nx, other := newDNSStub(t), newDNSStub(t)
+	nx.rcode.Store(3)
+	_, err := lookupVia(t, newDNSResolver([]string{nx.addr, other.addr}, dnsServerWait))
+	var de *net.DNSError
+	if !errors.As(err, &de) || !de.IsNotFound || other.udp.Load() != 0 {
+		t.Errorf("NXDOMAIN: %v, second server asked %d times; want not found, 0", err, other.udp.Load())
+	}
+}
+
+func TestDNS_TCP(t *testing.T) {
+	const wait = 400 * time.Millisecond
+	t.Run("truncated answer", func(t *testing.T) {
+		s := newDNSStub(t)
+		s.truncate.Store(true)
+		if _, err := lookupVia(t, newDNSResolver([]string{s.addr}, wait)); err != nil || s.tcp.Load() == 0 {
+			t.Errorf("%v, %d TCP queries", err, s.tcp.Load())
+		}
+	})
+	// The conn level, with the exchange Go's resolver would do.
+	query := []byte{0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'x', 0, 0, 1, 0, 1}
+	exchange := func(f *dnsFailover) (string, error) {
+		c, err := f.dial(context.Background(), "tcp", "ignored:53")
+		if err != nil {
+			return "", err
+		}
+		defer c.Close()
+		if _, ok := c.(net.PacketConn); ok {
+			t.Error("TCP connection looks like UDP to Go's resolver")
+		}
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		_, _ = c.Write(append([]byte{0, byte(len(query))}, query...))
+		b := make([]byte, 2+len(query))
+		_, err = io.ReadFull(c, b)
+		return c.RemoteAddr().String(), err
+	}
+	t.Run("silent server", func(t *testing.T) {
+		dead, live := newDNSStub(t), newDNSStub(t)
+		dead.silent.Store(true)
+		f := &dnsFailover{servers: []string{dead.addr, live.addr}, wait: wait}
+		start := time.Now()
+		if _, err := exchange(f); err == nil || time.Since(start) > 10*wait {
+			t.Fatalf("silent server: %v after %v, want a timeout after %v", err, time.Since(start), wait)
+		}
+		if at, err := exchange(f); err != nil || at != live.addr {
+			t.Errorf("second query: %s, %v, want an answer from %s", at, err, live.addr)
+		}
+	})
+	t.Run("refused connection", func(t *testing.T) {
+		live := newDNSStub(t)
+		closed := strings.TrimSuffix(strings.TrimPrefix(closedPortURL(t), "http://"), "/")
+		f := &dnsFailover{servers: []string{closed, live.addr}, wait: wait}
+		if at, err := exchange(f); err != nil || at != live.addr {
+			t.Errorf("first query: %s, %v, want an answer from %s at once", at, err, live.addr)
+		}
+	})
+	t.Run("server error", func(t *testing.T) {
+		bad, live := newDNSStub(t), newDNSStub(t)
+		bad.rcode.Store(2)
+		f := &dnsFailover{servers: []string{bad.addr, live.addr}, wait: wait}
+		if _, err := exchange(f); err != nil {
+			t.Fatal(err)
+		}
+		if at, _ := exchange(f); at != live.addr {
+			t.Errorf("after SERVFAIL over TCP: asked %s, want %s", at, live.addr)
+		}
+	})
+}
+
+// TestDNS_CancelledCallerIsNoFailure: a client that goes away during the dial
+// says nothing about the server.
+func TestDNS_CancelledCallerIsNoFailure(t *testing.T) {
+	s := newDNSStub(t)
+	f := &dnsFailover{servers: []string{s.addr, "127.0.0.1:1"}, wait: time.Second}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := f.dial(ctx, "tcp", ""); err == nil {
+		t.Fatal("dial with a cancelled context succeeded")
+	}
+	if n := f.cur.Load(); n != 0 {
+		t.Errorf("moved on %d servers", n)
+	}
+	// One server keeps the resolver's own deadline.
+	far := time.Now().Add(time.Hour)
+	if got := (&dnsFailover{servers: []string{s.addr}, wait: time.Second}).limit(far); !got.Equal(far) {
+		t.Errorf("single server: deadline shortened to %v", got)
+	}
+}
+
+func TestParseDNSServers(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want string // comma-separated; "" = system
+		warn int
+	}{
+		{"system", "", 0}, {" System ", "", 0},
+		{"1.1.1.1,8.8.8.8", "1.1.1.1:53,8.8.8.8:53", 0},
+		{" 9.9.9.9:5353 , ,1.1.1.1", "9.9.9.9:5353,1.1.1.1:53", 0},
+		{"::1", "[::1]:53", 0}, {"[::1]", "[::1]:53", 0}, {"[::1]:5353", "[::1]:5353", 0},
+		{"[2606:4700:4700::1111],2620:fe::fe", "[2606:4700:4700::1111]:53,[2620:fe::fe]:53", 0},
+		{"fe80::1%eth0", "[fe80::1%eth0]:53", 0}, {"[fe80::1%eth0]:53", "[fe80::1%eth0]:53", 0},
+		{"[1.1.1.1]", "1.1.1.1:53", 0},
+		{"dns.quad9.net,DNS.example.:5353", "dns.quad9.net:53,DNS.example.:5353", 0},
+		{"localhost:5353", "localhost:5353", 0},
+		{"1.1.1.1:domain", "1.1.1.1:domain", 0}, {":53", ":53", 0}, // worked before, keep working
+		{"sytem", "sytem:53", 1}, {"my_dns:53,1.1.1.1", "my_dns:53,1.1.1.1:53", 1},
+	} {
+		servers, warnings, err := parseDNSServers(tc.raw)
+		if err != nil || strings.Join(servers, ",") != tc.want || len(warnings) != tc.warn {
+			t.Errorf("%q: %q, warnings %q, %v; want %q, %d warnings", tc.raw, servers, warnings, err, tc.want, tc.warn)
+		}
+	}
+	for _, raw := range []string{
+		"127.0.0.1:99999", "127.0.0.1:0", "127.0.0.1:", "127.0.0.1:dns-x", "127.0.0.1:-1", "[::1]:",
+		"[[::1]]", "[::1", "::1]", "[]", "1.1.1", "1.1.1.1.1", "300.1.1.1", "8888",
+		"1.1.1.1 8.8.8.8", "1.1.1.1;8.8.8.8", "https://dns.google/dns-query", "a..b", "\"1.1.1.1\"",
+		"1.1.1.1,bad name",
+	} {
+		servers, _, err := parseDNSServers(raw)
+		if err == nil {
+			t.Errorf("%q accepted as %q", raw, servers)
+		} else if entry := raw[strings.LastIndex(raw, ",")+1:]; !strings.Contains(err.Error(), strconv.Quote(entry)) {
+			t.Errorf("%q: error %q does not name the entry", raw, err)
+		}
+	}
+	for _, raw := range []string{"", ",", " , "} {
+		if _, _, err := parseDNSServers(raw); err == nil || err.Error() != `--dns requires at least one server or "system"` {
+			t.Errorf("%q: %v", raw, err)
+		}
 	}
 }
