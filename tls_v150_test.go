@@ -361,6 +361,8 @@ func TestV150_WeakSignatureUnderTrustedRoot(t *testing.T) {
 		ips: []net.IP{net.ParseIP("127.0.0.1")}}, root, rootKey)
 	pool := x509.NewCertPool()
 	pool.AddCert(root)
+	trustRoots = pool
+	t.Cleanup(func() { trustRoots = nil })
 
 	for name, chain := range map[string][][]byte{"leaf only": {der}, "leaf and root": {der, rootDER}} {
 		t.Run(name, func(t *testing.T) {
@@ -381,6 +383,36 @@ func TestV150_WeakSignatureUnderTrustedRoot(t *testing.T) {
 		srv := tlsServerWith(t, [][]byte{der}, key, nil, nil)
 		if resp := inspectDiag(t, testCfg(t, x509.NewCertPool()), srv.URL); resp.Error.Type != "Incomplete chain or unknown issuer" {
 			t.Errorf("error = %+v", resp.Error)
+		}
+	})
+
+	t.Run("root sent but not trusted", func(t *testing.T) {
+		// Go gives the hint for a served candidate as well; the missing trust
+		// is the verdict all the same, and the weak signature an issue.
+		trustRoots = x509.NewCertPool()
+		defer func() { trustRoots = pool }()
+		srv := tlsServerWith(t, [][]byte{der, rootDER}, key, nil, nil)
+		resp := inspectDiag(t, testCfg(t, x509.NewCertPool()), srv.URL)
+		if resp.Error.Type != "Untrusted root certificate in the chain" || resp.Error.Message != "TLS certificate signed by unknown authority" {
+			t.Errorf("error = %+v", resp.Error)
+		}
+		if s := resp.SSL; s == nil || *s.Error != "Self-signed certificate in chain" || !strings.Contains(fmt.Sprint(s.Issues), "weak signature algorithm") {
+			t.Errorf("ssl = %+v", s)
+		}
+	})
+
+	t.Run("intermediate sent, root missing", func(t *testing.T) {
+		inter, interKey, interDER := newCert(t, certOpts{cn: "Old Intermediate", key: "rsa2048", isCA: true}, root, rootKey)
+		_, k, leaf := newCert(t, certOpts{cn: "sha1-inter.test", key: "rsa1024", sigAlg: x509.SHA1WithRSA,
+			ips: []net.IP{net.ParseIP("127.0.0.1")}}, inter, interKey)
+		srv := tlsServerWith(t, [][]byte{leaf, interDER}, k, nil, nil)
+		if resp := inspectDiag(t, testCfg(t, pool), srv.URL); resp.Error.Type != "TLS/SSL error" {
+			t.Errorf("trusted root: error = %+v", resp.Error)
+		}
+		trustRoots = x509.NewCertPool()
+		defer func() { trustRoots = pool }()
+		if resp := inspectDiag(t, testCfg(t, x509.NewCertPool()), srv.URL); resp.Error.Type != "Incomplete chain or unknown issuer" {
+			t.Errorf("untrusted root: error = %+v", resp.Error)
 		}
 	})
 

@@ -518,8 +518,16 @@ func TestV150_InvalidUTF8IsReported(t *testing.T) {
 	}
 
 	// A corrupt gzip stream may stop inside a character; that is decodeError.
-	if body := readDecodedBody(bytes.NewReader(v150Gzip(t, "ü")[:12]), "gzip", 0); !body.decodeError || body.truncated {
-		t.Fatalf("not the corrupt-stream case: %+v", body)
+	stream, found := v150Gzip(t, "ü"), false
+	for cut := 11; cut < len(stream); cut++ {
+		body := readDecodedBody(bytes.NewReader(stream[:cut]), "gzip", 0)
+		found = found || string(body.data) == "\xc3" && body.decodeError
+		if body.invalidUTF8 {
+			t.Errorf("cut at %d: %q counts as invalid UTF-8", cut, body.data)
+		}
+	}
+	if !found {
+		t.Error("no cut stopped inside the character; the test proves nothing")
 	}
 }
 
@@ -918,6 +926,64 @@ func TestV150_UserinfoResponsesAreNotStored(t *testing.T) {
 			if got, ok := do(u).Header()["Cache-Control"]; ok {
 				t.Errorf("%s without userinfo: Cache-Control = %q", name, got)
 			}
+		}
+	}
+}
+
+// TestV150_EmptyPostLeavesTheConnectionUsable: the read deadline of a POST must
+// not reach net/http's wait for the next request, which starts at once when
+// there is no body.
+func TestV150_EmptyPostLeavesTheConnectionUsable(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			w.(http.Flusher).Flush() // no Content-Length: the buffered branch
+			w.Write(make([]byte, 16<<20))
+			return
+		}
+		io.WriteString(w, "small")
+	}))
+	defer target.Close()
+	cfg := testCfg(t, nil)
+	cfg.requestTimeout = 400 * time.Millisecond
+	cfg.maxResponseBytes = 32 << 20
+	srv := v150Server(t, cfg)
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	br := bufio.NewReader(conn)
+	for i, method := range []string{http.MethodPost, http.MethodGet, http.MethodGet} {
+		fmt.Fprintf(conn, "%s /proxy?url=%s HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Proxy-Token: %s\r\n", method, url.QueryEscape(target.URL), cfg.sessionToken)
+		if method == http.MethodPost {
+			io.WriteString(conn, "Content-Length: 0\r\n")
+		}
+		io.WriteString(conn, "\r\n")
+		if i == 0 {
+			time.Sleep(cfg.requestTimeout + uploadGrace + 300*time.Millisecond) // a slow reader keeps the handler busy
+		}
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := io.Copy(io.Discard, resp.Body)
+		if resp.StatusCode != http.StatusOK || err != nil {
+			t.Errorf("request %d (%s): status %d, %d bytes, %v", i+1, method, resp.StatusCode, n, err)
+		}
+	}
+}
+
+// TestV150_BrokenTLSBodyIsNoHandshakeFailure: after the headers a TLS error is
+// a broken transfer.
+func TestV150_BrokenTLSBodyIsNoHandshakeFailure(t *testing.T) {
+	alert := &url.Error{Op: "Get", URL: "https://x.test/", Err: &net.OpError{Op: "local error", Err: errors.New("tls: bad record MAC")}}
+	for name, pe := range map[string]*proxyError{
+		"/proxy": bodyFailure(context.Background(), alert),
+		"/page":  (&cappedBody{readErr: alert}).bodyError(context.Background()),
+	} {
+		if pe.Error != "tls_error" || strings.Contains(pe.Message, "handshake") {
+			t.Errorf("%s: %+v", name, pe)
 		}
 	}
 }

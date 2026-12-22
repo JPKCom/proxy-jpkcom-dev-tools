@@ -7,8 +7,8 @@ package main
 // robots-sitemap, md) plus the error paths — to the real handlers and compares
 // every response (status, headers, body) with a file under testdata/golden/.
 // The files were recorded on v1.3.0 with -update; afterwards only the
-// differences listed in section 4.1 of the v1.4.0 spec may change, in one
-// reviewed commit of their own. Cases added later (underscore headers,
+// differences listed in section 4.1 of the v1.4.0 spec and in the README's list
+// of behaviour changes for v1.5.0 may change, in reviewed commits of their own. Cases added later (underscore headers,
 // method overrides without credentials, the size limit, main() with default
 // flags, an invalid /version challenge) were recorded the same way: this file
 // copied into an export of commit 92f51d6 (v1.3.0 code), -update there, then

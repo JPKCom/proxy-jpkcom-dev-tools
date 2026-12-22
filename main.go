@@ -1156,7 +1156,12 @@ func classifyUpstreamError(err error) (code string, message string) {
 	// checking that wrapper first would make them unreachable.
 	var unknownAuthErr x509.UnknownAuthorityError
 	if errors.As(err, &unknownAuthErr) {
-		if weakSignatureHint(unknownAuthErr) {
+		var certs []*x509.Certificate
+		var cve *tls.CertificateVerificationError
+		if errors.As(err, &cve) {
+			certs = cve.UnverifiedCertificates
+		}
+		if onlyWeakSignature(unknownAuthErr, certs) {
 			return "tls_error", "TLS certificate uses an insecure signature algorithm"
 		}
 		return "tls_error", "TLS certificate signed by unknown authority"
@@ -1641,7 +1646,13 @@ func proxyHandler(cfg *config, client *http.Client) http.Handler {
 			// handler and sets its own deadline before the next request on
 			// the connection. An error means the writer has no deadline (a
 			// test's recorder).
-			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(cfg.requestTimeout + uploadGrace))
+			//
+			// Not without a body: net/http then already waits for the next
+			// request on this connection, and a deadline expiring in that
+			// read would cancel the context of every request that follows.
+			if r.ContentLength != 0 {
+				_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(cfg.requestTimeout + uploadGrace))
+			}
 		}
 
 		current := target
@@ -1750,7 +1761,7 @@ func proxyHandler(cfg *config, client *http.Client) http.Handler {
 			buffered, truncated, err = readCapped(resp.Body, cfg.maxResponseBytes)
 			if err != nil {
 				log.Printf("upstream body error: %v", err)
-				writeUpstreamError(w, r, cfg, upstreamFailure(ctx, err))
+				writeUpstreamError(w, r, cfg, bodyFailure(ctx, err))
 				return
 			}
 		}
@@ -2358,22 +2369,31 @@ func isSelfSigned(c *x509.Certificate) bool {
 // the leaf cannot reach (intermediate missing or wrong) leaves the chain
 // incomplete rather than ending in an untrusted root.
 func servedChainReachesRoot(certs []*x509.Certificate) bool {
+	if len(certs) < 2 {
+		return false
+	}
 	return chainReachesRoot(certs, signatureValid)
 }
 
-// chainReachesRoot is the walk behind servedChainReachesRoot; signed reports
-// whether parent's key made child's signature.
+// chainReachesRoot is servedChainReachesRoot with the signature check as a
+// parameter.
+func chainReachesRoot(certs []*x509.Certificate, signed func(child, parent *x509.Certificate) bool) bool {
+	_, root := walkServedChain(certs, signed)
+	return root
+}
+
+// walkServedChain follows the issuers from the leaf (certs[0], must exist)
+// through the served certificates. It returns the last one reached — the leaf
+// itself if its issuer was not sent — and whether that is a self-signed root.
+// signed reports whether parent's key made child's signature.
 //
 // The server chooses the chain, and crypto/tls accepts several hundred
 // certificates in one message. Each step may check every certificate not yet
 // visited, so the walk only looks at the first maxChainCerts — the ones the
 // report describes — which keeps it below maxChainCerts² signature checks.
-func chainReachesRoot(certs []*x509.Certificate, signed func(child, parent *x509.Certificate) bool) bool {
+func walkServedChain(certs []*x509.Certificate, signed func(child, parent *x509.Certificate) bool) (top *x509.Certificate, root bool) {
 	if len(certs) > maxChainCerts {
 		certs = certs[:maxChainCerts]
-	}
-	if len(certs) < 2 {
-		return false
 	}
 	visited := make([]bool, len(certs))
 	visited[0] = true
@@ -2387,10 +2407,10 @@ func chainReachesRoot(certs []*x509.Certificate, signed func(child, parent *x509
 			}
 		}
 		if next < 0 {
-			return false
+			return cur, false
 		}
 		if isSelfIssued(certs[next]) && signed(certs[next], certs[next]) {
-			return true
+			return certs[next], true
 		}
 		visited[next] = true
 		cur = certs[next]
@@ -2675,8 +2695,9 @@ func certificateIssues(chain []chainLink, hostMatch *bool, selfSigned bool, now 
 // -----------------------------------------------------------------------
 
 // weakSignatureHint reports whether crypto/x509 rejected a candidate authority
-// because the signature uses an algorithm it refuses (SHA-1, MD5): the issuer
-// is known, the signature is what is not accepted. The hint is unexported and
+// because the signature uses an algorithm it refuses (SHA-1, MD5). The candidate
+// may be a trusted root or just a certificate the server sent, so the hint alone
+// says nothing about trust (see onlyWeakSignature). The hint is unexported and
 // only shows in the error text: `… (possibly because of "x509: cannot verify
 // signature: insecure algorithm SHA1-RSA" while trying to verify candidate
 // authority certificate "…")`. Only the part before the candidate's name
@@ -2685,6 +2706,34 @@ func certificateIssues(chain []chainLink, hostMatch *bool, selfSigned bool, now 
 func weakSignatureHint(err x509.UnknownAuthorityError) bool {
 	hint, _, _ := strings.Cut(err.Error(), " while trying to verify candidate")
 	return strings.Contains(hint, "insecure algorithm")
+}
+
+// trustRoots is the trust store onlyWeakSignature asks: nil means the system's.
+// Only tests set it, to match config.rootCAs.
+var trustRoots *x509.CertPool
+
+// onlyWeakSignature reports whether the weak signature is all that is wrong with
+// the chain, i.e. a trusted authority issued it. Where the chain is not trusted
+// either, that is the verdict, as with OpenSSL; the weak algorithm is still named
+// in the report's issues.
+//
+// If no served certificate leads any further than the leaf, the candidate in
+// Go's hint can only have come from the trust store. Otherwise the last served
+// certificate the leaf links up to has to be trusted itself.
+func onlyWeakSignature(err x509.UnknownAuthorityError, certs []*x509.Certificate) bool {
+	if !weakSignatureHint(err) {
+		return false
+	}
+	if len(certs) == 0 {
+		return true
+	}
+	top, _ := walkServedChain(certs, signatureValid)
+	if top == certs[0] {
+		return true
+	}
+	_, topErr := top.Verify(x509.VerifyOptions{Roots: trustRoots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}})
+	var unknown x509.UnknownAuthorityError
+	return topErr == nil || errors.As(topErr, &unknown) && weakSignatureHint(unknown)
 }
 
 // classifyTLSFailure explains a failed TLS connection in the PHP proxy's two
@@ -2719,7 +2768,7 @@ func classifyTLSFailure(err error, certs []*x509.Certificate, now time.Time) (er
 		if len(certs) > 0 && isSelfSigned(certs[0]) {
 			return "Self-signed certificate", "Self-signed certificate"
 		}
-		if weakSignatureHint(unknown) {
+		if onlyWeakSignature(unknown, certs) {
 			return "TLS/SSL error", "CA signature digest algorithm too weak"
 		}
 		if servedChainReachesRoot(certs) {
@@ -2937,7 +2986,7 @@ func hiddenTrustFailure(certs []*x509.Certificate, roots *x509.CertPool, reqErr 
 	}
 	_, err := leaf.Verify(opts)
 	var unknown x509.UnknownAuthorityError
-	if !errors.As(err, &unknown) || weakSignatureHint(unknown) {
+	if !errors.As(err, &unknown) || onlyWeakSignature(unknown, certs) {
 		return ""
 	}
 	reason, _ := classifyTLSFailure(unknown, certs, now)
@@ -3552,7 +3601,18 @@ func (b *cappedBody) bodyError(ctx context.Context) *proxyError {
 	if b.readErr == nil {
 		return nil
 	}
-	return upstreamFailure(ctx, b.readErr)
+	return bodyFailure(ctx, b.readErr)
+}
+
+// bodyFailure is upstreamFailure for an error while reading the body. The TLS
+// handshake is long over then, so a TLS alert or a corrupt record must not be
+// called a failed handshake.
+func bodyFailure(ctx context.Context, err error) *proxyError {
+	pe := upstreamFailure(ctx, err)
+	if pe.Error == "tls_error" {
+		pe.Message = "the TLS connection to the upstream host broke off"
+	}
+	return pe
 }
 
 // -----------------------------------------------------------------------
@@ -4327,11 +4387,15 @@ func isOwnAddress(ip net.IP, source func() ([]net.Addr, error)) bool {
 	return false
 }
 
+// systemInterfaceAddrs is the production source of isOwnAddress; a variable so
+// that a test can check both places that use it.
+var systemInterfaceAddrs = net.InterfaceAddrs
+
 // isOwnAddress is the package function with the configured address source.
 func (c *config) isOwnAddress(ip net.IP) bool {
 	source := c.interfaceAddrs
 	if source == nil {
-		source = net.InterfaceAddrs
+		source = systemInterfaceAddrs
 	}
 	return isOwnAddress(ip, source)
 }
@@ -4354,7 +4418,7 @@ func (c *config) isOwnAddress(ip net.IP) bool {
 // blockedError says "private" or "always_blocked"; localGuard refines that
 // (refineBlocked) where it knows more.
 func safeDialControl(_, address string, _ syscall.RawConn) error {
-	return checkDialAddress(address, net.InterfaceAddrs)
+	return checkDialAddress(address, systemInterfaceAddrs)
 }
 
 // checkDialAddress is safeDialControl with the source of the machine's own
@@ -6179,9 +6243,10 @@ const dnsServerWait = 2 * time.Second
 // a single nameserver in resolv.conf, tries each only twice — so rotating
 // through the servers on every query, as up to v1.4.1, kept hitting a dead one.
 //
-// A failure is a dial or read error, a timeout, or an answer that is an error
-// of the server (SERVFAIL, REFUSED, …). A UDP dial never fails for a silent
-// server, so the connection itself has to be watched (dnsWatch).
+// A failure is a dial, write or read error, a timeout, or an answer that is an
+// error of the server (SERVFAIL, REFUSED, …). A UDP dial never fails for a silent
+// server, so the connection itself has to be watched (dnsWatch). A local firewall
+// may refuse the write; Go's resolver then never reads.
 type dnsFailover struct {
 	servers []string
 	wait    time.Duration
@@ -6268,6 +6333,21 @@ func (w dnsWatch) result(b []byte, rcodeAt int, err error) {
 	}
 }
 
+// written looks at the result of a write.
+func (w dnsWatch) written(err error) {
+	if err != nil {
+		w.f.failed(w.seen)
+	}
+}
+
+// lameReferral reports an empty UDP answer from a server that is neither
+// responsible for the name nor willing to look it up (no AA, no RA, no records).
+// Go's resolver counts it as a failure of the server, too.
+func lameReferral(b []byte) bool {
+	return len(b) >= 12 && b[3]&0x0f == 0 && b[2]&0x04 == 0 && b[3]&0x80 == 0 &&
+		b[6]|b[7]|b[10]|b[11] == 0
+}
+
 // dnsUDPConn embeds *net.UDPConn, not net.Conn: Go's resolver recognises UDP
 // by the net.PacketConn methods and would speak TCP framing otherwise.
 type dnsUDPConn struct {
@@ -6282,6 +6362,15 @@ func (c *dnsUDPConn) SetDeadline(t time.Time) error {
 func (c *dnsUDPConn) Read(b []byte) (int, error) {
 	n, err := c.UDPConn.Read(b)
 	c.watch.result(b[:n], 3, err)
+	if err == nil && lameReferral(b[:n]) {
+		c.watch.f.failed(c.watch.seen)
+	}
+	return n, err
+}
+
+func (c *dnsUDPConn) Write(b []byte) (int, error) {
+	n, err := c.UDPConn.Write(b)
+	c.watch.written(err)
 	return n, err
 }
 
@@ -6301,6 +6390,12 @@ func (c *dnsTCPConn) Read(b []byte) (int, error) {
 	n, err := c.TCPConn.Read(b)
 	c.watch.result(b[:n], 2+3-c.off, err)
 	c.off += n
+	return n, err
+}
+
+func (c *dnsTCPConn) Write(b []byte) (int, error) {
+	n, err := c.TCPConn.Write(b)
+	c.watch.written(err)
 	return n, err
 }
 

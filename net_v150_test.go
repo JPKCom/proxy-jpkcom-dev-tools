@@ -544,7 +544,7 @@ func TestDNS_TCP(t *testing.T) {
 		}
 	})
 	// The conn level, with the exchange Go's resolver would do.
-	query := []byte{0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'x', 0, 0, 1, 0, 1}
+	query := []byte{0x7f, 0xfe, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'x', 0, 0, 1, 0, 1}
 	exchange := func(f *dnsFailover) (string, error) {
 		c, err := f.dial(context.Background(), "tcp", "ignored:53")
 		if err != nil {
@@ -556,8 +556,11 @@ func TestDNS_TCP(t *testing.T) {
 		}
 		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 		_, _ = c.Write(append([]byte{0, byte(len(query))}, query...))
-		b := make([]byte, 2+len(query))
-		_, err = io.ReadFull(c, b)
+		// The length and the message are separate reads, as in Go's resolver.
+		if _, err := io.ReadFull(c, make([]byte, 2)); err != nil {
+			return "", err
+		}
+		_, err = io.ReadFull(c, make([]byte, len(query)))
 		return c.RemoteAddr().String(), err
 	}
 	t.Run("silent server", func(t *testing.T) {
@@ -591,6 +594,82 @@ func TestDNS_TCP(t *testing.T) {
 			t.Errorf("after SERVFAIL over TCP: asked %s, want %s", at, live.addr)
 		}
 	})
+	t.Run("proper answer", func(t *testing.T) {
+		good, other := newDNSStub(t), newDNSStub(t)
+		f := &dnsFailover{servers: []string{good.addr, other.addr}, wait: wait}
+		if _, err := exchange(f); err != nil || f.cur.Load() != 0 {
+			t.Errorf("%v, moved on %d servers after a proper answer", err, f.cur.Load())
+		}
+	})
+}
+
+// TestDNS_FailedWriteMovesOn: a local firewall refuses the packet, and Go's
+// resolver never gets to a read. A closed socket fails in the same way.
+func TestDNS_FailedWriteMovesOn(t *testing.T) {
+	s := newDNSStub(t)
+	for _, network := range []string{"udp", "tcp"} {
+		f := &dnsFailover{servers: []string{s.addr, "127.0.0.1:1"}, wait: time.Second}
+		c, err := f.dial(context.Background(), network, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Close()
+		if _, err := c.Write([]byte("x")); err == nil || f.cur.Load() != 1 {
+			t.Errorf("%s: write error %v, moved on %d servers, want 1", network, err, f.cur.Load())
+		}
+	}
+}
+
+func TestDNS_LameReferral(t *testing.T) {
+	const aa, ra = 0x04, 0x80
+	msg := func(b2, b3, answers, additional byte) []byte {
+		return []byte{0, 1, 0x80 | b2, b3, 0, 1, 0, answers, 0, 0, 0, additional}
+	}
+	for name, tc := range map[string]struct {
+		b    []byte
+		want bool
+	}{
+		"empty, neither AA nor RA": {msg(0, 0, 0, 0), true},
+		"authoritative, no record": {msg(aa, 0, 0, 0), false},
+		"recursive, no record":     {msg(0, ra, 0, 0), false},
+		"answer":                   {msg(0, 0, 1, 0), false},
+		"additional record":        {msg(0, 0, 0, 1), false},
+		"NXDOMAIN":                 {msg(0, 3, 0, 0), false},
+		"short":                    {[]byte{0, 1, 0x80, 0}, false},
+	} {
+		if got := lameReferral(tc.b); got != tc.want {
+			t.Errorf("%s: %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+// Two servers have to fit into the 5 s of the pre-check.
+func TestDNS_WaitFitsThePrecheck(t *testing.T) {
+	if 2*dnsServerWait >= 5*time.Second {
+		t.Errorf("dnsServerWait = %v", dnsServerWait)
+	}
+}
+
+// TestSSRF_OwnAddressesInProduction: without the test hook both the pre-check
+// and the dialer ask the operating system.
+func TestSSRF_OwnAddressesInProduction(t *testing.T) {
+	old := systemInterfaceAddrs
+	defer func() { systemInterfaceAddrs = old }()
+	if addrs, err := old(); err != nil || len(addrs) == 0 {
+		t.Fatalf("net.InterfaceAddrs: %v, %v", addrs, err)
+	}
+	systemInterfaceAddrs = func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPNet{IP: net.ParseIP("93.184.216.34"), Mask: net.CIDRMask(24, 32)}}, nil
+	}
+	if !(&config{}).isOwnAddress(net.ParseIP("93.184.216.34")) {
+		t.Error("the pre-check does not know the own address")
+	}
+	if err := safeDialControl("tcp4", "93.184.216.34:80", nil); !errors.Is(err, errBlockedTarget) {
+		t.Errorf("the dialer lets the own address through: %v", err)
+	}
+	if err := safeDialControl("tcp4", "93.184.216.35:80", nil); err != nil {
+		t.Errorf("a neighbour is blocked: %v", err)
+	}
 }
 
 // TestDNS_CancelledCallerIsNoFailure: a client that goes away during the dial
@@ -913,7 +992,7 @@ func TestNewLocalServer_Limits(t *testing.T) {
 // port, and the sanitised log.
 func TestMain_Wiring(t *testing.T) {
 	stub := newDNSStub(t)
-	p := startMainProc(t, "--timeout", "7", "--max-mb", "3", "--dns", stub.addr, "--origin", "")
+	p := startMainProc(t, "--timeout", "7", "--max-mb", "3", "--dns", stub.addr+",sytem", "--origin", "")
 
 	_, port, _ := net.SplitHostPort(p.addr)
 	// 127.0.0.2 reaches a listener on 0.0.0.0 (on Linux), not one on 127.0.0.1.
@@ -923,6 +1002,10 @@ func TestMain_Wiring(t *testing.T) {
 	}
 	if !strings.Contains(p.out.String(), "EVERY website") {
 		t.Errorf("no warning for the empty --origin:\n%s", p.out.String())
+	}
+
+	if !strings.Contains(p.out.String(), `"sytem" is used as the host name`) {
+		t.Errorf("no warning for the suspicious --dns entry:\n%s", p.out.String())
 	}
 
 	var v versionResponse
