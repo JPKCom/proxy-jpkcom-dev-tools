@@ -4,10 +4,13 @@ package main
 // test for review N3: a git tag name may contain $( ), ; or |, so an
 // expression like ${{ github.ref_name }} written straight into a run: script
 // is script injection in the job that holds the release token. Expressions
-// belong in env:, and no checkout leaves the token in .git/config.
+// belong in env:, no checkout leaves the token in .git/config, and every
+// action is pinned to a commit: a moved tag would run foreign code with the
+// release token.
 
 import (
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -87,5 +90,26 @@ func TestWorkflow_CheckoutWithoutPersistedCredentials(t *testing.T) {
 	}
 	if checkouts != 3 {
 		t.Errorf("found %d checkouts, want 3 (verify, build, release)", checkouts)
+	}
+}
+
+// pinnedAction is "uses: owner/repo@<40 hex> # vX.Y.Z". The comment keeps the
+// version readable; Dependabot updates both.
+var pinnedAction = regexp.MustCompile(`^uses: [\w.-]+/[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$`)
+
+func TestWorkflow_ActionsPinnedToCommit(t *testing.T) {
+	uses := 0
+	for i, line := range readWorkflow(t) {
+		key := strings.TrimPrefix(strings.TrimSpace(line), "- ")
+		if !strings.HasPrefix(key, "uses:") {
+			continue
+		}
+		uses++
+		if !pinnedAction.MatchString(key) {
+			t.Errorf("line %d: action not pinned to a full commit SHA with a version comment: %s", i+1, key)
+		}
+	}
+	if uses < 8 {
+		t.Fatalf("found only %d uses: lines; is the workflow parser still right?", uses)
 	}
 }
