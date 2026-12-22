@@ -1092,7 +1092,7 @@ func classifyUpstreamError(err error) (code string, message string) {
 	}
 
 	// The target answered, but not with TLS — typically a plain HTTP server
-	// behind an https:// URL. http.Client replaces the RecordHeaderError with
+	// behind an https:// URL. roundTrip replaces the RecordHeaderError with
 	// ErrSchemeMismatch when the answer looks like HTTP, which is the usual
 	// case (https:// on port 80); a bare handshake still sees the former.
 	var recordErr tls.RecordHeaderError
@@ -2639,8 +2639,45 @@ func doTraced(ctx context.Context, client *http.Client, method, target string, b
 		tweak(req)
 	}
 	attachTargetAuth(req)
-	resp, err = client.Do(req)
+	resp, err = roundTrip(client, req)
 	return resp, ct, start, err
+}
+
+// roundTrip sends exactly one request through client's transport.
+//
+// Not client.Do: for a 301/302/303/307/308 it parses the first Location value
+// itself, before it asks CheckRedirect, and turns one it cannot parse
+// ("/100%-sale") into an error — the response is lost, although the redirect
+// is just what the caller wants to see. The proxy handles every Location
+// itself (lastLocation, resolveRedirect).
+//
+// What client.Do adds and the callers rely on is kept: errors arrive as
+// *url.Error with method and URL (never userinfo), and a plain HTTP answer to
+// a TLS handshake becomes http.ErrSchemeMismatch. Its Timeout and Jar are not
+// used: every request carries a deadline on its context.
+//
+// A status below 200 is an error too. The transport handles real 1xx answers,
+// so what is left is a 101 nobody asked for or a broken server's "099", which
+// http.ResponseWriter refuses with a panic.
+func roundTrip(client *http.Client, req *http.Request) (*http.Response, error) {
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport // as http.Client does; tests only
+	}
+	resp, err := transport.RoundTrip(req)
+	if err == nil && resp.StatusCode < 200 {
+		resp.Body.Close()
+		err = fmt.Errorf("upstream answered with the invalid final status %d", resp.StatusCode)
+	}
+	if err != nil {
+		var recordErr tls.RecordHeaderError
+		if errors.As(err, &recordErr) && string(recordErr.RecordHeader[:]) == "HTTP/" {
+			err = http.ErrSchemeMismatch
+		}
+		op := req.Method[:1] + strings.ToLower(req.Method[1:])
+		return nil, &url.Error{Op: op, URL: req.URL.Redacted(), Err: err}
+	}
+	return resp, nil
 }
 
 // newUpstreamRequest builds an upstream request with the browser's headers
@@ -2667,6 +2704,9 @@ func isHeadRefused(status int) bool {
 	return status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented
 }
 
+// maxEncodingProbe caps how long /inspect?body=1 waits for probeContentEncoding.
+const maxEncodingProbe = 5 * time.Second
+
 // probeContentEncoding asks the target with a HEAD — carrying the browser's
 // full Accept-Encoding — which Content-Encoding it really prefers (br, zstd,
 // …). The body GET that follows only accepts what the stdlib can decode, so
@@ -2678,7 +2718,7 @@ func probeContentEncoding(ctx context.Context, client *http.Client, target strin
 		return ""
 	}
 	attachTargetAuth(req)
-	resp, err := client.Do(req)
+	resp, err := roundTrip(client, req)
 	if err != nil {
 		return ""
 	}
@@ -2734,7 +2774,11 @@ func inspectHandler(cfg *config, client *http.Client) http.Handler {
 		// The HEAD runs untraced: the reported timing and IP belong to the GET.
 		var serverContentEncoding string
 		if includeBody {
-			serverContentEncoding = probeContentEncoding(ctx, client, target.String(), r)
+			// On a budget of its own: a target that never answers HEAD must
+			// not use up the time of the GET.
+			probeCtx, cancelProbe := context.WithTimeout(ctx, min(cfg.requestTimeout/3, maxEncodingProbe))
+			serverContentEncoding = probeContentEncoding(probeCtx, client, target.String(), r)
+			cancelProbe()
 		}
 
 		// HEAD unless the body (or a headers-only GET) is wanted. For body
@@ -4830,7 +4874,8 @@ func newUpstreamClient(cfg *config) *http.Client {
 		// Location, /proxy reports it as X-Upstream-Location or follows it
 		// itself with follow=1 — and must pass the SSRF pre-check before it
 		// is requested. The browser is never left to follow one (see
-		// forwardsResponseHeader).
+		// forwardsResponseHeader). roundTrip already uses the transport
+		// directly; this keeps a stray client.Do from following one.
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
