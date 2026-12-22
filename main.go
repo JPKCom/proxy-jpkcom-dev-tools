@@ -22,6 +22,7 @@ import (
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/md5"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
@@ -1772,7 +1773,7 @@ type chainLink struct {
 
 	Position           int      `json:"position"`       // 1-based, server order
 	Label              string   `json:"label"`          // "Server certificate", "Intermediate CA", …
-	SignatureValid     *bool    `json:"signatureValid"` // signed by the next cert (or itself); null if the issuer was not sent
+	SignatureValid     *bool    `json:"signatureValid"` // signed by the next cert (or itself); null if the issuer was not sent or Go cannot check the algorithm
 	SubjectOrg         *string  `json:"subjectOrg"`
 	SubjectDN          string   `json:"subjectDN"` // "C=US, O=Example, CN=example.com" (DER order)
 	IssuerOrg          *string  `json:"issuerOrg"`
@@ -1792,6 +1793,13 @@ type chainLink struct {
 	SHA256             string   `json:"sha256"`
 	SHA1               string   `json:"sha1"`
 	PEM                string   `json:"pem"`
+
+	// Not reported. selfSigned: the certificate's own key made the signature —
+	// SignatureValid alone does not say so, a self-issued certificate may also
+	// be signed by the next one. unchecked: the issuer was sent, but Go does
+	// not support the signature algorithm or the issuer's key type.
+	selfSigned bool
+	unchecked  bool
 }
 
 // tlsVersionName maps tls.Version* constants to human-readable names.
@@ -1910,6 +1918,8 @@ func openSSLSigAlgName(a x509.SignatureAlgorithm) string {
 		return "ecdsa-with-SHA512"
 	case x509.PureEd25519:
 		return "ED25519"
+	case x509.UnknownSignatureAlgorithm:
+		return "Unknown" // String() would be "0"
 	default:
 		return a.String()
 	}
@@ -1938,6 +1948,14 @@ var dnShortNames = map[string]string{
 	"2.5.4.97":                   "organizationIdentifier",
 	"1.2.840.113549.1.9.1":       "emailAddress",
 	"0.9.2342.19200300.100.1.25": "DC",
+	"0.9.2342.19200300.100.1.1":  "UID",
+	"2.5.4.12":                   "title",
+	"2.5.4.13":                   "description",
+	"2.5.4.41":                   "name",
+	"2.5.4.43":                   "initials",
+	"2.5.4.46":                   "dnQualifier",
+	"2.5.4.65":                   "pseudonym",
+	"1.2.840.113549.1.9.2":       "unstructuredName",
 	"1.3.6.1.4.1.311.60.2.1.1":   "jurisdictionL",
 	"1.3.6.1.4.1.311.60.2.1.2":   "jurisdictionST",
 	"1.3.6.1.4.1.311.60.2.1.3":   "jurisdictionC",
@@ -2043,10 +2061,15 @@ func describePublicKey(c *x509.Certificate) (desc string, rsaBits *int) {
 			return "Unknown", nil
 		}
 		return fmt.Sprintf("DSA %d bit", pub.P.BitLen()), nil
+	case *mldsa.PublicKey:
+		if pub == nil {
+			return "Unknown", nil
+		}
+		return pub.Parameters().String(), nil // "ML-DSA-65"
 	default:
-		// Includes a nil key, and X25519 (*ecdh.PublicKey) — the only other key
-		// type crypto/x509 parses, which a TLS server certificate cannot use.
-		// PHP's "Other (N bit)" branch therefore has no Go equivalent.
+		// Includes a nil key (a type crypto/x509 does not parse), and X25519
+		// (*ecdh.PublicKey), which a TLS server certificate cannot use. PHP's
+		// "Other (N bit)" branch has no Go equivalent.
 		return "Unknown", nil
 	}
 }
@@ -2097,9 +2120,22 @@ func isSelfSigned(c *x509.Certificate) bool {
 // step an issuer whose subject matches and whose key made the signature, in
 // any order. Like OpenSSL's verify error 19 versus 20: a self-signed root
 // the leaf cannot reach (intermediate missing or wrong) leaves the chain
-// incomplete rather than ending in an untrusted root. Each step moves to a
-// certificate not yet visited, so the walk ends after len(certs) steps.
+// incomplete rather than ending in an untrusted root.
 func servedChainReachesRoot(certs []*x509.Certificate) bool {
+	return chainReachesRoot(certs, signatureValid)
+}
+
+// chainReachesRoot is the walk behind servedChainReachesRoot; signed reports
+// whether parent's key made child's signature.
+//
+// The server chooses the chain, and crypto/tls accepts several hundred
+// certificates in one message. Each step may check every certificate not yet
+// visited, so the walk only looks at the first maxChainCerts — the ones the
+// report describes — which keeps it below maxChainCerts² signature checks.
+func chainReachesRoot(certs []*x509.Certificate, signed func(child, parent *x509.Certificate) bool) bool {
+	if len(certs) > maxChainCerts {
+		certs = certs[:maxChainCerts]
+	}
 	if len(certs) < 2 {
 		return false
 	}
@@ -2109,7 +2145,7 @@ func servedChainReachesRoot(certs []*x509.Certificate) bool {
 	for {
 		next := -1
 		for i, c := range certs {
-			if !visited[i] && bytes.Equal(c.RawSubject, cur.RawIssuer) && signatureValid(cur, c) {
+			if !visited[i] && bytes.Equal(c.RawSubject, cur.RawIssuer) && signed(cur, c) {
 				next = i
 				break
 			}
@@ -2117,7 +2153,7 @@ func servedChainReachesRoot(certs []*x509.Certificate) bool {
 		if next < 0 {
 			return false
 		}
-		if isSelfSigned(certs[next]) {
+		if isSelfIssued(certs[next]) && signed(certs[next], certs[next]) {
 			return true
 		}
 		visited[next] = true
@@ -2178,31 +2214,43 @@ func describeCertificate(c *x509.Certificate, now time.Time) chainLink {
 	}
 }
 
-// signatureValid reports whether parent's key made child's signature — a pure
+// signatureValid reports whether parent's key made child's signature. A
+// signature Go cannot check counts as not valid; checkSignature tells the two
+// apart.
+func signatureValid(child, parent *x509.Certificate) bool {
+	v := checkSignature(child, parent)
+	return v != nil && *v
+}
+
+// checkSignature checks child's signature against parent's key — a pure
 // signature check like openssl_x509_verify, nothing else. Not
 // CheckSignatureFrom: that also demands that parent is a CA, which would
-// report a self-signed leaf as broken.
-func signatureValid(child, parent *x509.Certificate) bool {
+// report a self-signed leaf as broken. Returns nil when the question cannot be
+// answered: a signature algorithm or key type crypto/x509 does not support
+// (sha224WithRSAEncryption, for one).
+func checkSignature(child, parent *x509.Certificate) *bool {
 	if child == nil || parent == nil || parent.PublicKey == nil {
-		return false
+		return nil
 	}
 	err := parent.CheckSignature(child.SignatureAlgorithm, child.RawTBSCertificate, child.Signature)
-	if err == nil {
-		return true
+	if errors.Is(err, x509.ErrUnsupportedAlgorithm) {
+		return nil
 	}
+	valid := err == nil
 	// crypto/x509 refuses MD5 outright, OpenSSL still checks it. Only the
 	// display depends on this; nothing is ever trusted because of it.
 	var insecure x509.InsecureAlgorithmError
 	if errors.As(err, &insecure) && child.SignatureAlgorithm == x509.MD5WithRSA {
 		if pub, ok := parent.PublicKey.(*rsa.PublicKey); ok {
 			sum := md5.Sum(child.RawTBSCertificate)
-			return rsa.VerifyPKCS1v15(pub, crypto.MD5, sum[:], child.Signature) == nil
+			valid = rsa.VerifyPKCS1v15(pub, crypto.MD5, sum[:], child.Signature) == nil
 		}
 	}
-	return false
+	return &valid
 }
 
-// maxChainCerts caps how many certificates of a served chain are described.
+// maxChainCerts caps how many certificates of a served chain are described and
+// walked (chainReachesRoot).
 const maxChainCerts = 10
 
 // rootWord matches a CA named "… Root …"; such a CA with an issuer other than
@@ -2220,19 +2268,33 @@ func buildCertificateChain(certs []*x509.Certificate, now time.Time) []chainLink
 		link := describeCertificate(c, now)
 		link.Position = i + 1
 
+		hasNext := i+1 < len(certs)
 		switch {
 		case link.SelfIssued:
-			v := signatureValid(c, c)
-			link.SignatureValid = &v
-		case i+1 < len(certs):
-			v := signatureValid(c, certs[i+1])
-			link.SignatureValid = &v
+			link.SignatureValid = checkSignature(c, c)
+			link.selfSigned = link.SignatureValid != nil && *link.SignatureValid
+			link.unchecked = link.SignatureValid == nil
+			if link.selfSigned {
+				break
+			}
+			// Same name as its issuer, but another key: a server certificate
+			// carrying its CA's name, or a CA key rollover.
+			if hasNext {
+				if v := checkSignature(c, certs[i+1]); v == nil || *v {
+					link.SignatureValid, link.unchecked = v, v == nil
+				}
+			} else if len(c.AuthorityKeyId) > 0 && !bytes.Equal(c.AuthorityKeyId, c.SubjectKeyId) {
+				link.SignatureValid, link.unchecked = nil, false // the issuer was not sent
+			}
+		case hasNext:
+			link.SignatureValid = checkSignature(c, certs[i+1])
+			link.unchecked = link.SignatureValid == nil
 		}
 
 		switch {
 		case i == 0:
 			link.Label = "Server certificate"
-		case link.SelfIssued && link.SignatureValid != nil && *link.SignatureValid:
+		case link.selfSigned:
 			link.Label = "Root CA (self-signed)"
 		case link.IsCA && rootWord.MatchString(link.Subject):
 			link.Label = "Cross-signed root (acts as intermediate)"
@@ -2308,7 +2370,8 @@ func certMatchesHost(host string, sans []string, cn string) *bool {
 var weakSigAlg = regexp.MustCompile(`(?i)md5|sha1With|sha1-`)
 
 // certificateIssues is a port of the dns-ssl tool's certificateIssues(): the
-// same rules, order and English messages.
+// same rules, order and English messages, plus a warning for a signature that
+// Go cannot check. verdictIssues adds what only the failed connection knows.
 func certificateIssues(chain []chainLink, hostMatch *bool, selfSigned bool, now time.Time) []certIssue {
 	issues := []certIssue{}
 	if len(chain) == 0 {
@@ -2361,6 +2424,11 @@ func certificateIssues(chain []chainLink, hostMatch *bool, selfSigned bool, now 
 		if c.Position < len(chain) && c.SignatureValid != nil && !*c.SignatureValid {
 			add("error", "Chain order or content is wrong: %s is not signed by the following certificate.", c.Subject)
 			break
+		}
+	}
+	for _, c := range chain {
+		if c.unchecked {
+			add("warning", "%s: the signature could not be checked (algorithm or key type not supported by localproxy).", c.Subject)
 		}
 	}
 	return issues
@@ -2570,6 +2638,10 @@ func buildSSLInfo(certs []*x509.Certificate, state *tls.ConnectionState, host st
 	}
 	leaf := certs[0]
 	chain := buildCertificateChain(certs, now)
+	signatureAlgorithm := leaf.SignatureAlgorithm.String()
+	if leaf.SignatureAlgorithm == x509.UnknownSignatureAlgorithm {
+		signatureAlgorithm = "Unknown" // String() would be "0"
+	}
 
 	info := &sslInfo{
 		Subject:            leaf.Subject.CommonName,
@@ -2579,7 +2651,7 @@ func buildSSLInfo(certs []*x509.Certificate, state *tls.ConnectionState, host st
 		DaysLeft:           daysUntil(leaf.NotAfter, now),
 		SANs:               chain[0].SANs, // DNS names and IPs: an IP-only cert would otherwise report none
 		Chain:              chain,
-		SignatureAlgorithm: leaf.SignatureAlgorithm.String(),
+		SignatureAlgorithm: signatureAlgorithm,
 		PublicKeyAlgorithm: leaf.PublicKeyAlgorithm.String(),
 		Verified:           verified,
 		Valid:              verified,
@@ -2601,7 +2673,7 @@ func buildSSLInfo(certs []*x509.Certificate, state *tls.ConnectionState, host st
 	}
 
 	info.HostMatch = certMatchesHost(host, chain[0].SANs, chain[0].Subject)
-	info.SelfSigned = chain[0].SelfIssued && chain[0].SignatureValid != nil && *chain[0].SignatureValid
+	info.SelfSigned = chain[0].selfSigned
 	info.Issues = certificateIssues(chain, info.HostMatch, info.SelfSigned, now)
 	return info
 }
