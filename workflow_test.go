@@ -93,6 +93,40 @@ func TestWorkflow_CheckoutWithoutPersistedCredentials(t *testing.T) {
 	}
 }
 
+// setup-go must install the version of go.mod (it sets GOTOOLCHAIN=local, so
+// an older patch from the runner fails instead of switching up) and must not
+// restore a cache: that would skip tests with stored results and feed
+// release builds.
+func TestWorkflow_SetupGo(t *testing.T) {
+	lines := readWorkflow(t)
+	setups := 0
+	for i, line := range lines {
+		if !strings.Contains(line, "uses: actions/setup-go@") {
+			continue
+		}
+		setups++
+		stepIndent := indentOf(line) - 2
+		with := map[string]bool{}
+		for _, l := range lines[i+1:] {
+			if strings.TrimSpace(l) == "" {
+				continue
+			}
+			if indentOf(l) <= stepIndent {
+				break
+			}
+			with[strings.TrimSpace(l)] = true
+		}
+		for _, want := range []string{"go-version-file: go.mod", "cache: false"} {
+			if !with[want] {
+				t.Errorf("line %d: setup-go without %q", i+1, want)
+			}
+		}
+	}
+	if setups != 2 {
+		t.Errorf("found %d setup-go steps, want 2 (verify, build)", setups)
+	}
+}
+
 // pinnedAction is "uses: owner/repo@<40 hex> # vX.Y.Z". The comment keeps the
 // version readable; update both together.
 var pinnedAction = regexp.MustCompile(`^uses: [\w.-]+/[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$`)

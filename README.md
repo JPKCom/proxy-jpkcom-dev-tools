@@ -1615,9 +1615,9 @@ used as the release text when present, followed by GitHub's generated list of
 changes. Download and test the binaries from the draft, then publish it.
 
 Every action in the workflow is pinned to a full commit SHA (a test enforces
-this). The pins are updated by hand. The Go version
-of a release is at least the one in the `go` line of `go.mod`, so raise that
-line for a Go security release.
+this). The pins are updated by hand. Releases are built with exactly the Go
+version in the `go` line of `go.mod`, so raise that line for a Go security
+release.
 
 ---
 
