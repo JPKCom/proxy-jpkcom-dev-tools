@@ -1,0 +1,247 @@
+package main
+
+// Tests for the network and start-up findings of the v1.5.0 audit: SSRF
+// ranges, own addresses, NAT64, response header cap, DNS failover, flags,
+// banner warnings, log output, shutdown and the wiring in main. httptest and
+// loopback only — no real DNS, no internet.
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+// -----------------------------------------------------------------------
+// SSRF: IPv6 ranges, NAT64, own addresses (F37, F38, F39)
+// -----------------------------------------------------------------------
+
+// ownAddrs is an interfaceAddrs source with fixed addresses.
+func ownAddrs(ips ...string) func() ([]net.Addr, error) {
+	var addrs []net.Addr
+	for _, s := range ips {
+		ip := net.ParseIP(s)
+		bits := 128
+		if ip.To4() != nil {
+			bits = 32
+		}
+		addrs = append(addrs, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits/2, bits)})
+	}
+	return func() ([]net.Addr, error) { return addrs, nil }
+}
+
+// ssrfVerdicts returns the block reason of the pre-check and of the dialer for
+// a request that does not start at a local target ("" = let through).
+func ssrfVerdicts(t *testing.T, cfg *config, host, ip string) (pre, dial string) {
+	t.Helper()
+	pre = cfg.blockReason(host, "80", net.ParseIP(ip), false)
+	err := cfg.refineBlocked(cfg.dialControlOrDefault()("tcp", net.JoinHostPort(ip, "80"), nil))
+	var be *blockedError
+	switch {
+	case errors.As(err, &be):
+		dial = be.reason
+	case err != nil:
+		t.Fatalf("%s: dial control: %v", ip, err)
+	}
+	return pre, dial
+}
+
+func TestSSRF_IPv6SpecialRanges(t *testing.T) {
+	cfg := newTestConfig()
+	cfg.interfaceAddrs = ownAddrs()
+	blocked := []string{
+		"::", "::7f00:1", "::808:808", // IPv4-compatible
+		"64:ff9b:1::a00:1", "64:ff9b:1:ffff:ffff:ffff:808:808", // local-use NAT64
+		"100:0:0:1::1", "2001::1", "2001:0:4136:e378:8000:63bf:3fff:fdd2", "2001:2::1",
+		"3fff::1", "3fff:fff::1", "5f00::1", "fec0::2", "feff::1",
+		"2002:808:808::1", // 6to4 stays blocked whatever it embeds
+	}
+	for _, ip := range blocked {
+		if pre, dial := ssrfVerdicts(t, cfg, ip, ip); pre != reasonAlwaysBlocked || dial != reasonAlwaysBlocked {
+			t.Errorf("%s: pre-check %q, dialer %q, want always_blocked", ip, pre, dial)
+		}
+	}
+	// Neighbours of the new ranges and ordinary addresses stay reachable;
+	// ::/96 must not catch IPv4 or IPv4-mapped addresses.
+	for _, ip := range []string{
+		"8.8.8.8", "::ffff:8.8.8.8", "2001:1:0::1", "2001:200::1", "2001:4860:4860::8888",
+		"2001:3::1", "2600::1", "2a00:1450::1", "64:ff9c::1", "::1:0:0:1",
+	} {
+		if pre, dial := ssrfVerdicts(t, cfg, ip, ip); pre != "" || dial != "" {
+			t.Errorf("%s: pre-check %q, dialer %q, want public", ip, pre, dial)
+		}
+	}
+	// ::1 keeps its own, openable class although ::/96 contains it.
+	if pre, dial := ssrfVerdicts(t, cfg, "::1", "::1"); pre != reasonPrivate || dial != reasonPrivate {
+		t.Errorf("::1: pre-check %q, dialer %q, want private", pre, dial)
+	}
+	list, err := parseAllowLocal([]string{"[::1]"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.allowLocal = list
+	if v := cfg.localVerdict("::1", "80", net.ParseIP("::1")); v != verdictAllowed {
+		t.Errorf("::1 with an entry: verdict %v, want allowed", v)
+	}
+}
+
+// TestSSRF_NAT64 covers the loosened rule for 64:ff9b::/96: the embedded IPv4
+// address decides, at both layers, and --allow-local never opens one.
+func TestSSRF_NAT64(t *testing.T) {
+	const own = "93.184.216.50"
+	cases := []struct {
+		embedded string
+		blocked  bool
+	}{
+		{"8.8.8.8", false}, {"93.184.216.34", false}, {"172.32.0.1", false}, {"100.128.0.1", false},
+		{"127.0.0.1", true}, {"127.255.255.254", true},
+		{"10.0.0.1", true}, {"172.16.0.1", true}, {"172.31.255.255", true}, {"192.168.1.1", true},
+		{"169.254.169.254", true}, {"100.64.0.1", true}, {"100.100.100.200", true},
+		{"0.0.0.0", true}, {"192.0.0.8", true}, {"192.0.2.1", true}, {"198.18.0.1", true},
+		{"198.51.100.1", true}, {"203.0.113.5", true}, {"224.0.0.1", true}, {"240.0.0.1", true}, {"255.255.255.255", true},
+		{own, true},
+	}
+	for _, entries := range []string{
+		"",
+		// Would open the plain IPv4 addresses, and names on loopback.
+		"127.0.0.0/16,10.0.0.0/16,172.16.0.0/16,192.168.0.0/16,100.64.0.0/16,100.100.0.0/16,wp.example",
+	} {
+		cfg := newTestConfig()
+		cfg.interfaceAddrs = ownAddrs(own)
+		if entries != "" {
+			list, err := parseAllowLocal([]string{entries}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.allowLocal = list
+		}
+		for _, tc := range cases {
+			ip := make(net.IP, net.IPv6len)
+			copy(ip, net.ParseIP("64:ff9b::"))
+			copy(ip[12:], net.ParseIP(tc.embedded).To4())
+			want := ""
+			if tc.blocked {
+				want = reasonAlwaysBlocked
+			}
+			for _, host := range []string{ip.String(), "wp.example", "other.example"} {
+				for _, localStart := range []bool{false, true} {
+					if got := cfg.blockReason(host, "80", ip, localStart); got != want {
+						t.Errorf("entries %q, %s (%s) as %s, localStart %v: pre-check %q, want %q", entries, ip, tc.embedded, host, localStart, got, want)
+					}
+				}
+				if _, dial := ssrfVerdicts(t, cfg, host, ip.String()); dial != want {
+					t.Errorf("entries %q, %s (%s): dialer %q, want %q", entries, ip, tc.embedded, dial, want)
+				}
+			}
+		}
+	}
+	if _, err := parseAllowLocal([]string{"[64:ff9b::a00:1]"}, 0); err == nil {
+		t.Error("an --allow-local entry for a NAT64 address was accepted")
+	}
+}
+
+// TestSSRF_DNS64Site: a DNS64 resolver adds 64:ff9b::<IPv4> to an IPv4-only
+// site; the pre-check must not refuse it for that.
+func TestSSRF_DNS64Site(t *testing.T) {
+	cfg, _ := localCfg(t, "", map[string]string{
+		"v4only.example":  "93.184.216.34,64:ff9b::5db8:d822",
+		"v6only.example":  "64:ff9b::5db8:d822",
+		"rebound.example": "93.184.216.34,64:ff9b::a00:1",
+	}, nil)
+	cfg.interfaceAddrs = ownAddrs()
+	for host, want := range map[string]string{"v4only.example": "", "v6only.example": "", "rebound.example": reasonAlwaysBlocked} {
+		blocked, reason := cfg.precheckHost(context.Background(), host, "443", false)
+		if blocked != (want != "") || reason != want {
+			t.Errorf("%s: blocked %v, reason %q, want %q", host, blocked, reason, want)
+		}
+	}
+}
+
+func TestSSRF_OwnAddresses(t *testing.T) {
+	const own4, own6, neighbour = "93.184.216.50", "2a02:8109:1::10", "2a02:8109:1::11"
+	source := ownAddrs("127.0.0.1", "192.168.1.5", own4, own6)
+
+	cfg := newTestConfig()
+	cfg.interfaceAddrs = source
+	for _, tc := range []struct{ host, ip, pre, dial string }{
+		{"site.example", own4, reasonPrivate, reasonPrivate},
+		{"site.example", own6, reasonPrivate, reasonPrivate},
+		{"site.example", "::ffff:" + own4, reasonPrivate, reasonPrivate},
+		{own6, own6, reasonAlwaysBlocked, reasonPrivate}, // a literal no entry can open
+		{own4, own4, reasonAlwaysBlocked, reasonPrivate},
+		{"site.example", neighbour, "", ""}, // only this machine, not its network
+		{"site.example", "93.184.216.34", "", ""},
+		{"site.example", "192.168.1.5", reasonPrivate, reasonPrivate},
+	} {
+		if pre, dial := ssrfVerdicts(t, cfg, tc.host, tc.ip); pre != tc.pre || dial != tc.dial {
+			t.Errorf("%s on %s: pre-check %q, dialer %q, want %q, %q", tc.host, tc.ip, pre, dial, tc.pre, tc.dial)
+		}
+	}
+
+	// With a list: a listed name still reaches the machine's own public
+	// address when the request started there, and only then.
+	list, err := parseAllowLocal([]string{"dev.example"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.allowLocal = list
+	ip := net.ParseIP(own6)
+	if got := cfg.blockReason("dev.example", "443", ip, true); got != "" {
+		t.Errorf("listed name, local start: %q, want allowed", got)
+	}
+	if got := cfg.blockReason("dev.example", "443", ip, false); got != reasonNotAllowlisted {
+		t.Errorf("listed name, public start: %q, want not_allowlisted", got)
+	}
+	if got := cfg.blockReason("dev.example", "8080", ip, true); got != reasonNotAllowlisted {
+		t.Errorf("listed name, other port: %q, want not_allowlisted", got)
+	}
+	if got := cfg.blockReason("other.example", "443", ip, true); got != reasonNotAllowlisted {
+		t.Errorf("unlisted name: %q, want not_allowlisted", got)
+	}
+	// The machine's own LAN address keeps its rule: a name entry alone does
+	// not open it.
+	if got := cfg.blockReason("dev.example", "443", net.ParseIP("192.168.1.5"), true); got != reasonNotAllowlisted {
+		t.Errorf("listed name on the own LAN address: %q, want not_allowlisted", got)
+	}
+
+	// Interfaces unreadable: public addresses stay reachable, fixed ranges
+	// stay blocked.
+	cfg = newTestConfig()
+	cfg.interfaceAddrs = func() ([]net.Addr, error) { return nil, errors.New("no netlink") }
+	if pre, dial := ssrfVerdicts(t, cfg, "site.example", "93.184.216.34"); pre != "" || dial != "" {
+		t.Errorf("unreadable interfaces: public address refused (%q, %q)", pre, dial)
+	}
+	if pre, dial := ssrfVerdicts(t, cfg, "site.example", "10.0.0.1"); pre != reasonPrivate || dial != reasonPrivate {
+		t.Errorf("unreadable interfaces: 10.0.0.1 gives %q, %q, want private", pre, dial)
+	}
+}
+
+// TestSSRF_OwnAddressRedirect runs the attack end to end: a target redirects
+// the proxy to a public address of the machine. Nothing may be dialled there.
+func TestSSRF_OwnAddressRedirect(t *testing.T) {
+	const own = "2a02:8109:1::10"
+	origin := httptest.NewServer(redirectTo("http://[" + own + "]:3306/"))
+	defer origin.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(origin.URL, "http://"))
+	start := "http://localhost:" + port + "/"
+
+	for _, name := range []string{"pre-check", "dialer"} {
+		cfg, _ := localCfg(t, "localhost:"+port, nil, nil)
+		cfg.interfaceAddrs = ownAddrs(own)
+		if name == "dialer" {
+			// Pre-check out of the way: the dialer must refuse on its own.
+			cfg.ssrfCheck = func(string) bool { return false }
+		}
+		rr := doProxy(t, cfg, http.MethodGet, start, "&follow=1", nil)
+		if pe := decodeProxyError(t, rr); pe.Error != "blocked_target" || pe.Reason == "" {
+			t.Errorf("%s, /proxy: %d %+v, want blocked_target", name, rr.Code, pe)
+		}
+		page := decodePage(t, doPage(t, cfg, start, ""))
+		if page.Error == nil || page.Error.Error != "blocked_target" {
+			t.Errorf("%s, /page: error %+v, want blocked_target", name, page.Error)
+		}
+	}
+}

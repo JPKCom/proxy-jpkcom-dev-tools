@@ -144,6 +144,11 @@ type config struct {
 	// them with one answer. Test-only: main never sets it, and nil means
 	// cfg.resolver.
 	lookupIP func(ctx context.Context, host string) ([]net.IPAddr, error)
+
+	// interfaceAddrs replaces net.InterfaceAddrs as the source of the
+	// machine's own addresses (isOwnAddress). Test-only: main never sets it,
+	// and nil means net.InterfaceAddrs.
+	interfaceAddrs func() ([]net.Addr, error)
 }
 
 // dialControlOrDefault returns the configured dial Control hook, falling back
@@ -151,6 +156,11 @@ type config struct {
 func (c *config) dialControlOrDefault() func(network, address string, c syscall.RawConn) error {
 	if c.dialControl != nil {
 		return c.dialControl
+	}
+	if c.interfaceAddrs != nil {
+		return func(_, address string, _ syscall.RawConn) error {
+			return checkDialAddress(address, c.interfaceAddrs)
+		}
 	}
 	return safeDialControl
 }
@@ -3661,9 +3671,13 @@ var errBlockedTarget = errors.New("target address is blocked")
 //
 //   - Reserved and special-purpose IPv4 space (0/8, 192.0.0.0/24, 198.18/15,
 //     multicast, 240/4) which can route to unexpected local destinations.
-//   - NAT64 (64:ff9b::/96) and 6to4 (2002::/16), which embed an IPv4 address
-//     inside an IPv6 one. On a NAT64 network, 64:ff9b::7f00:1 reaches
-//     127.0.0.1 — the v4 check never sees it.
+//   - IPv6 forms that embed an IPv4 address the v4 check never sees: NAT64
+//     (64:ff9b::/96 and the local-use 64:ff9b:1::/48), 6to4 (2002::/16),
+//     Teredo (2001::/32) and IPv4-compatible (::/96). On a NAT64 network,
+//     64:ff9b::7f00:1 reaches 127.0.0.1. All of them are blocked as a whole,
+//     except 64:ff9b::/96: isBlockedIP judges its embedded address instead,
+//     because DNS64 resolvers synthesise it for every IPv4-only site. (It
+//     stays in the list for checkAllowRange: no --allow-local entry opens it.)
 //   - IPv4-mapped IPv6 (::ffff:127.0.0.1) is handled by net.IPNet.Contains,
 //     which normalises such addresses to their 4-byte form before matching.
 var privateRangeCIDRs = func() []*net.IPNet {
@@ -3684,15 +3698,22 @@ var privateRangeCIDRs = func() []*net.IPNet {
 		"224.0.0.0/4", // multicast
 		"240.0.0.0/4", // reserved, includes 255.255.255.255
 		// IPv6
-		"::/128",        // unspecified
-		"::1/128",       // loopback
-		"64:ff9b::/96",  // RFC 6052 NAT64 — embeds IPv4
-		"100::/64",      // RFC 6666 discard-only
-		"2001:db8::/32", // documentation
-		"2002::/16",     // RFC 3056 6to4 — embeds IPv4
-		"fc00::/7",      // unique local
-		"fe80::/10",     // link-local
-		"ff00::/8",      // multicast
+		"::/96",          // unspecified, and RFC 4291 IPv4-compatible — embeds IPv4
+		"::1/128",        // loopback
+		"64:ff9b::/96",   // RFC 6052 NAT64 — embeds IPv4, see isBlockedIP
+		"64:ff9b:1::/48", // RFC 8215 local-use NAT64 — may embed private IPv4
+		"100::/64",       // RFC 6666 discard-only
+		"100:0:0:1::/64", // RFC 9780 dummy prefix
+		"2001::/32",      // RFC 4380 Teredo — embeds IPv4
+		"2001:2::/48",    // RFC 5180 benchmarking
+		"2001:db8::/32",  // documentation
+		"2002::/16",      // RFC 3056 6to4 — embeds IPv4
+		"3fff::/20",      // RFC 9637 documentation
+		"5f00::/16",      // RFC 9602 segment routing SIDs
+		"fc00::/7",       // unique local
+		"fe80::/10",      // link-local
+		"fec0::/10",      // RFC 3879 site-local (deprecated, still used by QEMU)
+		"ff00::/8",       // multicast
 	}
 	nets := make([]*net.IPNet, 0, len(cidrs))
 	for _, cidr := range cidrs {
@@ -3705,11 +3726,28 @@ var privateRangeCIDRs = func() []*net.IPNet {
 	return nets
 }()
 
+// nat64Prefix is the well-known NAT64 prefix (RFC 6052). Its last four bytes
+// are the IPv4 address the translator connects to.
+var nat64Prefix = mustParseCIDRs("64:ff9b::/96")[0]
+
+// nat64Embedded returns the IPv4 address inside a 64:ff9b::/96 address, nil
+// for any other address.
+func nat64Embedded(ip net.IP) net.IP {
+	if len(ip) != net.IPv6len || !nat64Prefix.Contains(ip) {
+		return nil
+	}
+	return net.IPv4(ip[12], ip[13], ip[14], ip[15])
+}
+
 // isBlockedIP reports whether the given IP falls in a range the proxy must
-// never connect to.
+// never connect to. A 64:ff9b::/96 address is judged by the IPv4 address it
+// embeds. The machine's own addresses are a separate question (isOwnAddress).
 func isBlockedIP(ip net.IP) bool {
 	if ip == nil {
 		return true
+	}
+	if v4 := nat64Embedded(ip); v4 != nil {
+		ip = v4
 	}
 	for _, network := range privateRangeCIDRs {
 		if network.Contains(ip) {
@@ -3717,6 +3755,56 @@ func isBlockedIP(ip net.IP) bool {
 		}
 	}
 	return false
+}
+
+// ownAddrsErrOnce limits the "cannot read the interfaces" log line to one.
+var ownAddrsErrOnce sync.Once
+
+// isOwnAddress reports whether ip is assigned to one of this machine's
+// interfaces — directly, or embedded in a 64:ff9b::/96 address. The fixed
+// ranges cannot know those: with native IPv6 the machine normally has a public
+// address, and its router's firewall, which hides local services from the
+// internet, does not stand between the proxy and them. A page analysed over
+// IPv6 sees that address and could redirect the proxy to it.
+//
+// source is net.InterfaceAddrs outside tests. It is read on every call because
+// addresses change while the proxy runs. If it fails, nothing counts as own:
+// the fixed ranges still apply, and the proxy stays usable.
+//
+// Neighbours in the same network are not covered, only this machine.
+func isOwnAddress(ip net.IP, source func() ([]net.Addr, error)) bool {
+	if v4 := nat64Embedded(ip); v4 != nil {
+		ip = v4
+	}
+	addrs, err := source()
+	if err != nil {
+		ownAddrsErrOnce.Do(func() {
+			log.Printf("warn: cannot read this machine's addresses, its public ones are not blocked: %v", err)
+		})
+		return false
+	}
+	for _, a := range addrs {
+		var own net.IP
+		switch a := a.(type) {
+		case *net.IPNet:
+			own = a.IP
+		case *net.IPAddr:
+			own = a.IP
+		}
+		if own.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// isOwnAddress is the package function with the configured address source.
+func (c *config) isOwnAddress(ip net.IP) bool {
+	source := c.interfaceAddrs
+	if source == nil {
+		source = net.InterfaceAddrs
+	}
+	return isOwnAddress(ip, source)
 }
 
 // safeDialControl is a net.Dialer.Control hook and the authoritative SSRF
@@ -3737,6 +3825,12 @@ func isBlockedIP(ip net.IP) bool {
 // blockedError says "private" or "always_blocked"; localGuard refines that
 // (refineBlocked) where it knows more.
 func safeDialControl(_, address string, _ syscall.RawConn) error {
+	return checkDialAddress(address, net.InterfaceAddrs)
+}
+
+// checkDialAddress is safeDialControl with the source of the machine's own
+// addresses as a parameter (config.interfaceAddrs in tests).
+func checkDialAddress(address string, interfaceAddrs func() ([]net.Addr, error)) error {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
 		host = address
@@ -3753,6 +3847,13 @@ func safeDialControl(_, address string, _ syscall.RawConn) error {
 			reason = reasonAlwaysBlocked
 		}
 		return &blockedError{ip: ip, addr: address, detail: ip.String(), reason: reason}
+	}
+	if isOwnAddress(ip, interfaceAddrs) {
+		reason := reasonPrivate
+		if nat64Embedded(ip) != nil {
+			reason = reasonAlwaysBlocked
+		}
+		return &blockedError{ip: ip, addr: address, detail: ip.String() + " (this machine's own address)", reason: reason}
 	}
 	return nil
 }
@@ -3801,6 +3902,8 @@ func isPrivateHost(ctx context.Context, hostname string, resolver *net.Resolver)
 //   - An IP/CIDR entry allows URLs with an IP literal in that range, and opens
 //     that range to the name entries.
 //   - Without a port an entry covers 80 and 443 only.
+//   - A public address of this machine itself counts like loopback for a name
+//     entry; no IP/CIDR entry can name it.
 //   - Some addresses are never reachable, whatever the list says
 //     (isAlwaysBlockedIP, and loopback on the proxy's own port).
 //   - Only a request whose start URL is on the list may reach a local target;
@@ -3893,8 +3996,10 @@ func inAnyNet(nets []*net.IPNet, ip net.IP) bool {
 
 // isAlwaysBlockedIP reports an address no --allow-local entry can open: a
 // blocked range outside the allowable classes (link-local with the cloud
-// metadata address 169.254.169.254, 0/8, multicast, documentation, NAT64 and
-// 6to4, …) or one of metadataAddrs. nil counts as blocked.
+// metadata address 169.254.169.254, 0/8, multicast, documentation, 6to4, …) or
+// one of metadataAddrs. nil counts as blocked. A NAT64 address is never in an
+// allowable class, so one that embeds a blocked IPv4 address always counts,
+// also when an entry would open that IPv4 address itself.
 func isAlwaysBlockedIP(ip net.IP) bool {
 	if ip == nil {
 		return true
@@ -4185,7 +4290,7 @@ func checkAllowRange(n *net.IPNet) error {
 	if overlaps {
 		return errors.New("mixes address classes; use ranges that lie wholly inside 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, [::1] or [fc00::/7]")
 	}
-	return errors.New("is a public range; public addresses are allowed anyway and need no entry")
+	return errors.New("is a public range; public addresses are allowed anyway and need no entry (this machine's own ones are reachable only through a name entry)")
 }
 
 // lastIP returns the last address of n.
@@ -4360,9 +4465,9 @@ func (c *config) isOwnPort(ip net.IP, port string) bool {
 type verdict int
 
 const (
-	verdictPublic         verdict = iota // not a private address: the normal path
+	verdictPublic         verdict = iota // neither private nor this machine's own: the normal path
 	verdictAllowed                       // a local address the list opens for this host:port
-	verdictNotAllowlisted                // a private address the list does not open
+	verdictNotAllowlisted                // a private or own address the list does not open
 	verdictAlwaysBlocked                 // never reachable
 )
 
@@ -4370,7 +4475,19 @@ const (
 // is the requested name or IP literal, ip the address that would be dialled.
 func (c *config) localVerdict(host, port string, ip net.IP) verdict {
 	if !isBlockedIP(ip) {
-		return verdictPublic
+		if !c.isOwnAddress(ip) {
+			return verdictPublic
+		}
+		// A public address of this machine. A listed name may reach this
+		// machine through loopback already, so it may through this address
+		// too; nothing else opens it, and no entry can name it as a literal.
+		switch {
+		case net.ParseIP(host) != nil || nat64Embedded(ip) != nil:
+			return verdictAlwaysBlocked
+		case c.nameEntryAllows(normHost(host), port):
+			return verdictAllowed
+		}
+		return verdictNotAllowlisted
 	}
 	if isAlwaysBlockedIP(ip) || c.isOwnPort(ip, port) {
 		return verdictAlwaysBlocked
