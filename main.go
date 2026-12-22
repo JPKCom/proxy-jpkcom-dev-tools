@@ -1071,6 +1071,9 @@ func classifyUpstreamError(err error) (code string, message string) {
 	// checking that wrapper first would make them unreachable.
 	var unknownAuthErr x509.UnknownAuthorityError
 	if errors.As(err, &unknownAuthErr) {
+		if weakSignatureHint(unknownAuthErr) {
+			return "tls_error", "TLS certificate uses an insecure signature algorithm"
+		}
 		return "tls_error", "TLS certificate signed by unknown authority"
 	}
 	var certInvalidErr x509.CertificateInvalidError
@@ -2438,6 +2441,19 @@ func certificateIssues(chain []chainLink, hostMatch *bool, selfSigned bool, now 
 // TLS verdict and the handshake-only diagnostic probe
 // -----------------------------------------------------------------------
 
+// weakSignatureHint reports whether crypto/x509 rejected a candidate authority
+// because the signature uses an algorithm it refuses (SHA-1, MD5): the issuer
+// is known, the signature is what is not accepted. The hint is unexported and
+// only shows in the error text: `… (possibly because of "x509: cannot verify
+// signature: insecure algorithm SHA1-RSA" while trying to verify candidate
+// authority certificate "…")`. Only the part before the candidate's name
+// counts — the server chooses that name. The platform verifiers (Windows,
+// macOS) give no such hint.
+func weakSignatureHint(err x509.UnknownAuthorityError) bool {
+	hint, _, _ := strings.Cut(err.Error(), " while trying to verify candidate")
+	return strings.Contains(hint, "insecure algorithm")
+}
+
 // classifyTLSFailure explains a failed TLS connection in the PHP proxy's two
 // vocabularies: errorType as the dns-ssl tool shows it (classifyProxySslError)
 // and verifyText as OpenSSL's verify result (seo ssl.error).
@@ -2469,6 +2485,9 @@ func classifyTLSFailure(err error, certs []*x509.Certificate, now time.Time) (er
 	if errors.As(err, &unknown) || errors.As(err, &noRoots) {
 		if len(certs) > 0 && isSelfSigned(certs[0]) {
 			return "Self-signed certificate", "Self-signed certificate"
+		}
+		if unknown.Cert != nil && weakSignatureHint(unknown) {
+			return "TLS/SSL error", "CA signature digest algorithm too weak"
 		}
 		if servedChainReachesRoot(certs) {
 			return "Untrusted root certificate in the chain", "Self-signed certificate in chain"
@@ -2519,6 +2538,9 @@ var errNoProbeAddress = errors.New("no connected address to probe")
 // For a request whose start URL is an --allow-local target (localStartFrom on
 // ctx) the probe decides exactly as localGuard does: when localVerdict allows
 // host on that IP, it may dial that one ip:port and nothing else (LOCAL-5).
+//
+// A handshake that fails after the server's certificate was read still counts
+// as a result; the late error goes to the log.
 func probeTLS(ctx context.Context, cfg *config, host, port, ip string) (*tls.ConnectionState, error) {
 	ctx, cancel := context.WithTimeout(ctx, tlsProbeTimeout) // never exceeds the parent's deadline
 	defer cancel()
@@ -2558,16 +2580,29 @@ func probeTLS(ctx context.Context, cfg *config, host, port, ip string) (*tls.Con
 	// is never handed to an http.Transport. The trust verdict reported to the
 	// client comes from the verified content connection (classifyTLSFailure),
 	// not from this probe.
+	//
+	// VerifyConnection verifies nothing here, it only keeps the state: up to
+	// TLS 1.2 the server's certificate arrives before the handshake can still
+	// fail, for instance because the server wants a client certificate.
+	var seen *tls.ConnectionState
 	tc := tls.Client(raw, &tls.Config{
 		ServerName:         sni,
 		InsecureSkipVerify: true,
 		MinVersion:         tls.VersionTLS10,
 		CipherSuites:       suites,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			seen = &cs
+			return nil
+		},
 	})
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = tc.SetDeadline(deadline)
 	}
 	if err := tc.HandshakeContext(ctx); err != nil {
+		if seen != nil {
+			log.Printf("tls probe for %s: handshake failed after the certificate: %v", host, err)
+			return seen, nil
+		}
 		return nil, err
 	}
 	state := tc.ConnectionState()
@@ -2614,8 +2649,66 @@ func diagnoseTLSFailure(ctx context.Context, cfg *config, target *url.URL, ip st
 	info := buildSSLInfo(certs, state, host, false, &verifyText, &errorType, source, now)
 	if info != nil {
 		info.ProbeError = note
+		info.Issues = append(info.Issues, verdictIssues(info, certs, cfg.rootCAs, reqErr, now)...)
 	}
 	return info
+}
+
+// verdictIssues explains what the verdict alone leaves open, without changing
+// it:
+//
+//   - hostMatch follows the PHP proxy's rule (CN fallback, any SAN type), the
+//     verdict crypto/x509's stricter one, so a report can say "covered" and
+//     "host name does not match" at once.
+//   - crypto/x509 checks validity, then the host name, then the chain, and
+//     stops at the first fault. An untrusted chain stays hidden behind the
+//     first two; OpenSSL reports it first.
+func verdictIssues(info *sslInfo, certs []*x509.Certificate, roots *x509.CertPool, reqErr error, now time.Time) []certIssue {
+	var issues []certIssue
+	var hostErr x509.HostnameError
+	if errors.As(reqErr, &hostErr) && info.HostMatch != nil && *info.HostMatch {
+		issues = append(issues, certIssue{Type: "error", Msg: "The certificate has no matching subjectAltName of the right type — " +
+			"browsers ignore the CN and expect an IP address as an IP entry, so they reject it."})
+	}
+	if !info.SelfSigned { // certificateIssues already says so
+		if reason := hiddenTrustFailure(certs, roots, reqErr, now); reason != "" {
+			issues = append(issues, certIssue{Type: "error", Msg: "The certificate chain is also not trusted: " + reason + "."})
+		}
+	}
+	return issues
+}
+
+// hiddenTrustFailure verifies the chain once more, without the host name and at
+// a time within the leaf's validity, when reqErr is a validity or host name
+// error. It returns the classified reason when the chain leads to no trusted
+// root, else "". Any other outcome — including an issuer that was not valid at
+// that time, or a signature algorithm Go refuses — proves no distrust.
+// crypto/x509 limits its own work (100 signature checks).
+func hiddenTrustFailure(certs []*x509.Certificate, roots *x509.CertPool, reqErr error, now time.Time) string {
+	var hostErr x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	if !errors.As(reqErr, &hostErr) && !(errors.As(reqErr, &invalid) && invalid.Reason == x509.Expired) {
+		return ""
+	}
+	leaf := certs[0]
+	at := now
+	if at.After(leaf.NotAfter) {
+		at = leaf.NotAfter
+	}
+	if at.Before(leaf.NotBefore) {
+		at = leaf.NotBefore
+	}
+	opts := x509.VerifyOptions{Roots: roots, CurrentTime: at, Intermediates: x509.NewCertPool()}
+	for _, c := range certs[1:] {
+		opts.Intermediates.AddCert(c)
+	}
+	_, err := leaf.Verify(opts)
+	var unknown x509.UnknownAuthorityError
+	if !errors.As(err, &unknown) || weakSignatureHint(unknown) {
+		return ""
+	}
+	reason, _ := classifyTLSFailure(unknown, certs, now)
+	return reason
 }
 
 // diagnoseRequestTLS runs diagnoseTLSFailure for a diag=1 request with a budget

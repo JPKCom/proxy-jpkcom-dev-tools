@@ -3,12 +3,16 @@ package main
 import (
 	"crypto"
 	"crypto/mldsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -27,6 +31,21 @@ func issueText(issues []certIssue) string {
 		sb.WriteString(i.Type + ": " + i.Msg + "\n")
 	}
 	return sb.String()
+}
+
+// inspectDiag runs /inspect?diag=1 and returns the decoded result, failing the
+// test unless the request ended in an inline error.
+func inspectDiag(t *testing.T, cfg *config, target string) inspectResponse {
+	t.Helper()
+	rr := doInspect(t, cfg, target, "&diag=1")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status %d — %s", rr.Code, rr.Body.String())
+	}
+	resp := decodeInspect(t, rr)
+	if resp.Error == nil {
+		t.Fatalf("expected an inline error: %s", rr.Body.String())
+	}
+	return resp
 }
 
 // -----------------------------------------------------------------------
@@ -165,6 +184,195 @@ func TestV150_UnsupportedSignatureAlgorithm(t *testing.T) {
 	info = buildSSLInfo([]*x509.Certificate{&self}, nil, "", false, nil, nil, "probe", time.Now())
 	if got := fmtBoolPtr(info.Chain[0].SignatureValid); got != "null" || info.SelfSigned {
 		t.Errorf("self-issued: signatureValid = %s, selfSigned = %v", got, info.SelfSigned)
+	}
+}
+
+// -----------------------------------------------------------------------
+// F8, F9: contradictions and hidden faults are explained in issues
+// -----------------------------------------------------------------------
+
+func TestV150_HostMatchContradictionExplained(t *testing.T) {
+	p := newTestPKI(t)
+	for name, o := range map[string]certOpts{
+		"CN only":       {cn: "127.0.0.1", dns: []string{}, ips: []net.IP{}},
+		"IP in dNSName": {cn: "ip-as-dns.test", dns: []string{"127.0.0.1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			der, key := p.leaf(t, o)
+			srv := tlsServerWith(t, [][]byte{der, p.interDER}, key, nil, nil)
+			s := inspectDiag(t, testCfg(t, p.pool), srv.URL).SSL
+			if s == nil || s.ErrorType == nil || *s.ErrorType != "Host name does not match the certificate" {
+				t.Fatalf("verdict changed: %+v", s)
+			}
+			if s.HostMatch == nil || !*s.HostMatch {
+				t.Errorf("hostMatch = %s, want true as before", fmtBoolPtr(s.HostMatch))
+			}
+			if issues := issueText(s.Issues); !strings.Contains(issues, "error: ") || !strings.Contains(issues, "subjectAltName") {
+				t.Errorf("issues do not explain the contradiction: %q", issues)
+			}
+		})
+	}
+
+	t.Run("plain mismatch gets no extra issue", func(t *testing.T) {
+		der, key := p.leaf(t, certOpts{cn: "other.test", dns: []string{"other.test"}})
+		srv := tlsServerWith(t, [][]byte{der, p.interDER}, key, nil, nil)
+		s := inspectDiag(t, testCfg(t, p.pool), srv.URL).SSL
+		if len(s.Issues) != 1 || strings.Contains(issueText(s.Issues), "subjectAltName") {
+			t.Errorf("issues = %s", issueText(s.Issues))
+		}
+	})
+}
+
+func TestV150_HiddenDistrustIsReported(t *testing.T) {
+	p := newTestPKI(t)
+	now := time.Now()
+	day := 24 * time.Hour
+	const marker = "also not trusted"
+	untrusted := x509.NewCertPool()
+
+	for _, tc := range []struct {
+		name     string
+		o        certOpts
+		chain    func(leaf []byte) [][]byte
+		roots    *x509.CertPool
+		wantType string
+		want     string // text of the extra issue, "" for none
+	}{
+		{"wrong host, untrusted root sent", certOpts{cn: "a.test", dns: []string{"a.test"}},
+			func(l []byte) [][]byte { return [][]byte{l, p.interDER, p.rootDER} }, untrusted,
+			"Host name does not match the certificate", "Untrusted root certificate in the chain"},
+		{"wrong host, unknown issuer", certOpts{cn: "b.test", dns: []string{"b.test"}},
+			func(l []byte) [][]byte { return [][]byte{l, p.interDER} }, untrusted,
+			"Host name does not match the certificate", "Incomplete chain or unknown issuer"},
+		{"expired, untrusted root", certOpts{cn: "c.test", notBefore: now.Add(-60 * day), notAfter: now.Add(-30 * time.Minute)},
+			func(l []byte) [][]byte { return [][]byte{l, p.interDER, p.rootDER} }, untrusted,
+			"Certificate expired", "Untrusted root certificate in the chain"},
+		{"not yet valid, untrusted root", certOpts{cn: "d.test", notBefore: now.Add(day), notAfter: now.Add(60 * day)},
+			func(l []byte) [][]byte { return [][]byte{l, p.interDER, p.rootDER} }, untrusted,
+			"Certificate not yet valid", "Untrusted root certificate in the chain"},
+		{"wrong host, trusted", certOpts{cn: "e.test", dns: []string{"e.test"}},
+			func(l []byte) [][]byte { return [][]byte{l, p.interDER} }, p.pool,
+			"Host name does not match the certificate", ""},
+		// The issuers were not valid yet at the end of the leaf's life — an
+		// expiry problem, no proof of distrust.
+		{"expired before its issuers existed", certOpts{cn: "f.test", notBefore: now.Add(-60 * day), notAfter: now.Add(-30 * day)},
+			func(l []byte) [][]byte { return [][]byte{l, p.interDER} }, p.pool,
+			"Certificate expired", ""},
+		{"expired, trusted", certOpts{cn: "g.test", notBefore: now.Add(-60 * day), notAfter: now.Add(-30 * time.Minute)},
+			func(l []byte) [][]byte { return [][]byte{l, p.interDER} }, p.pool,
+			"Certificate expired", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			der, key := p.leaf(t, tc.o)
+			srv := tlsServerWith(t, tc.chain(der), key, nil, nil)
+			resp := inspectDiag(t, testCfg(t, tc.roots), srv.URL)
+			if resp.SSL == nil || *resp.SSL.ErrorType != tc.wantType || resp.Error.Type != tc.wantType {
+				t.Fatalf("verdict changed: %+v", resp.Error)
+			}
+			issues := issueText(resp.SSL.Issues)
+			if tc.want == "" && strings.Contains(issues, marker) {
+				t.Errorf("unexpected trust issue: %s", issues)
+			}
+			if tc.want != "" && (!strings.Contains(issues, marker) || !strings.Contains(issues, tc.want)) {
+				t.Errorf("issues lack %q: %s", tc.want, issues)
+			}
+		})
+	}
+
+	t.Run("self-signed is reported once", func(t *testing.T) {
+		_, key, der := newCert(t, certOpts{cn: "self-wrong-host.test", dns: []string{"self-wrong-host.test"}}, nil, nil)
+		srv := tlsServerWith(t, [][]byte{der}, key, nil, nil)
+		issues := issueText(inspectDiag(t, testCfg(t, untrusted), srv.URL).SSL.Issues)
+		if !strings.Contains(issues, "self-signed") || strings.Contains(issues, marker) {
+			t.Errorf("issues = %s", issues)
+		}
+	})
+}
+
+// -----------------------------------------------------------------------
+// F10: a SHA-1 signature under a trusted root
+// -----------------------------------------------------------------------
+
+func TestV150_WeakSignatureUnderTrustedRoot(t *testing.T) {
+	root, rootKey, rootDER := newCert(t, certOpts{cn: "Old Company CA", key: "rsa2048", isCA: true}, nil, nil)
+	_, key, der := newCert(t, certOpts{cn: "sha1-leaf.test", key: "rsa2048", sigAlg: x509.SHA1WithRSA,
+		ips: []net.IP{net.ParseIP("127.0.0.1")}}, root, rootKey)
+	pool := x509.NewCertPool()
+	pool.AddCert(root)
+
+	for name, chain := range map[string][][]byte{"leaf only": {der}, "leaf and root": {der, rootDER}} {
+		t.Run(name, func(t *testing.T) {
+			srv := tlsServerWith(t, chain, key, nil, nil)
+			resp := inspectDiag(t, testCfg(t, pool), srv.URL)
+			if resp.Error.Error != "tls_error" || resp.Error.Type != "TLS/SSL error" ||
+				resp.Error.Message != "TLS certificate uses an insecure signature algorithm" {
+				t.Errorf("error = %+v", resp.Error)
+			}
+			if s := resp.SSL; s == nil || *s.ErrorType != "TLS/SSL error" || *s.Error != "CA signature digest algorithm too weak" {
+				t.Errorf("ssl = %+v", s)
+			}
+		})
+	}
+
+	t.Run("root not trusted", func(t *testing.T) {
+		// No candidate authority, so Go gives no hint: plain distrust.
+		srv := tlsServerWith(t, [][]byte{der}, key, nil, nil)
+		if resp := inspectDiag(t, testCfg(t, x509.NewCertPool()), srv.URL); resp.Error.Type != "Incomplete chain or unknown issuer" {
+			t.Errorf("error = %+v", resp.Error)
+		}
+	})
+
+	t.Run("the hint cannot be forged through a CA name", func(t *testing.T) {
+		// Go's text quotes the candidate's name; the name must not decide.
+		const evil = "insecure algorithm"
+		notCA, notCAKey, notCADER := newCert(t, certOpts{cn: evil}, nil, nil)
+		_, k, leaf := newCert(t, certOpts{cn: "forged.test", ips: []net.IP{net.ParseIP("127.0.0.1")}}, notCA, notCAKey)
+		srv := tlsServerWith(t, [][]byte{leaf, notCADER}, k, nil, nil)
+		cfg := testCfg(t, x509.NewCertPool())
+		_, err := newUpstreamClient(cfg).Get(srv.URL)
+		var unknown x509.UnknownAuthorityError
+		if !errors.As(err, &unknown) || !strings.Contains(err.Error(), evil) {
+			t.Skipf("Go gave no hint for this chain: %v", err)
+		}
+		if resp := inspectDiag(t, cfg, srv.URL); resp.Error.Type == "TLS/SSL error" {
+			t.Errorf("error = %+v", resp.Error)
+		}
+	})
+}
+
+// -----------------------------------------------------------------------
+// F11: the probe keeps the chain of a handshake that fails later
+// -----------------------------------------------------------------------
+
+func TestV150_ProbeKeepsChainOfMutualTLS12(t *testing.T) {
+	p := newTestPKI(t)
+	der, key := p.leaf(t, certOpts{cn: "mtls.test"})
+	var requests atomic.Int32
+	for name, version := range map[string]uint16{"TLSv1.2": tls.VersionTLS12, "TLSv1.3": tls.VersionTLS13} {
+		t.Run(name, func(t *testing.T) {
+			logged := captureLog(t)
+			srv := tlsServerWith(t, [][]byte{der, p.interDER}, key, func(c *tls.Config) {
+				c.MinVersion, c.MaxVersion = version, version
+				c.ClientAuth = tls.RequireAnyClientCert
+			}, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
+			resp := inspectDiag(t, testCfg(t, p.pool), srv.URL)
+			if resp.Error.Error != "tls_error" || resp.Error.Type != "TLS/SSL error" {
+				t.Errorf("error = %+v", resp.Error)
+			}
+			s := resp.SSL
+			if s == nil {
+				t.Fatal("ssl is null although the server sent its certificate")
+			}
+			if s.CertSource != "probe" || s.Protocol != name || s.Cipher == "" || len(s.Chain) != 2 || s.Verified {
+				t.Errorf("certSource=%q protocol=%q cipher=%q chain=%d verified=%v", s.CertSource, s.Protocol, s.Cipher, len(s.Chain), s.Verified)
+			}
+			if version == tls.VersionTLS12 && !strings.Contains(logged.String(), "handshake failed after the certificate") {
+				t.Errorf("the late handshake error is not logged: %s", logged.String())
+			}
+		})
+	}
+	if n := requests.Load(); n != 0 {
+		t.Errorf("%d requests reached the handler", n)
 	}
 }
 
