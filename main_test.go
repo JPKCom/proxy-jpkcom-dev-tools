@@ -1728,8 +1728,7 @@ func TestProxy_UntruncatedBodyKeepsContentLength(t *testing.T) {
 }
 
 // A compressed body without Content-Length (chunked) is buffered before the
-// headers go out, so a cut there must be announced too — unlike the plain
-// chunked stream, whose headers are already sent when the cap hits.
+// headers go out, so a cut there must be announced too.
 func TestProxy_TruncatedCompressedChunked(t *testing.T) {
 	var page strings.Builder
 	for i := 0; i < 5000; i++ {

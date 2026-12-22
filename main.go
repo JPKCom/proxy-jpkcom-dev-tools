@@ -1518,8 +1518,41 @@ func proxyHandler(cfg *config, client *http.Client) http.Handler {
 		}
 		defer resp.Body.Close()
 
+		cl := resp.Header.Get("Content-Length")
+		ce := resp.Header.Get("Content-Encoding")
+		// Like X-Upstream-IP, this describes the request up to the response
+		// headers, so it is taken before a body is buffered.
+		timing := ct.timingHeader(requestStart)
+
+		// A HEAD answer, a 204 and a 304 have no body to count or to cut,
+		// whatever their headers announce.
+		bodiless := r.Method == http.MethodHead ||
+			resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified
+
 		// ------------------------------------------------------------------
-		// 6. Write CORS headers + upstream response headers to the client.
+		// 6. A body without Content-Length is read completely (capped at
+		//    maxResponseBytes) before anything is written to the client: only
+		//    then can a transfer that breaks off, or runs into the timeout,
+		//    still be answered with an error. Streamed, it would end like a
+		//    complete response. With a Content-Length net/http notices the
+		//    short body itself and breaks the client's connection.
+		// ------------------------------------------------------------------
+		var (
+			buffered  []byte
+			truncated bool
+		)
+		if cl == "" && !bodiless {
+			var err error
+			buffered, truncated, err = readCapped(resp.Body, cfg.maxResponseBytes)
+			if err != nil {
+				log.Printf("upstream body error: %v", err)
+				writeUpstreamError(w, r, cfg, upstreamFailure(ctx, err))
+				return
+			}
+		}
+
+		// ------------------------------------------------------------------
+		// 7. Write CORS headers + upstream response headers to the client.
 		// ------------------------------------------------------------------
 		writeCORSHeaders(w, r, cfg)
 		copyResponseHeaders(resp, w)
@@ -1542,8 +1575,8 @@ func proxyHandler(cfg *config, client *http.Client) http.Handler {
 		if ip := ct.remoteIP(); ip != "" {
 			w.Header().Set("X-Upstream-IP", ip)
 		}
-		w.Header().Set("X-Upstream-Timing", ct.timingHeader(requestStart))
-		if ce := resp.Header.Get("Content-Encoding"); ce != "" {
+		w.Header().Set("X-Upstream-Timing", timing)
+		if ce != "" {
 			w.Header().Set("X-Upstream-Content-Encoding", ce)
 		}
 		// Where a redirect points, resolved against the URL that returned it
@@ -1596,23 +1629,22 @@ func proxyHandler(cfg *config, client *http.Client) http.Handler {
 		w.Header().Set("Access-Control-Expose-Headers", strings.Join(slices.Sorted(maps.Keys(exposeSet)), ", "))
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 
-		cl := resp.Header.Get("Content-Length")
-		ce := resp.Header.Get("Content-Encoding")
-
 		// ------------------------------------------------------------------
-		// 7. Stream the response body (capped at maxResponseBytes if set).
-		//    When Content-Length is missing but the response is compressed
-		//    (chunked + Content-Encoding), buffer to count the transfer size.
-		//    This is safe because the body is already capped at maxResponseBytes.
+		// 8. Send the response body: none, streamed (known size), or the
+		//    bytes buffered above.
 		// ------------------------------------------------------------------
-		var bodySource io.Reader = resp.Body
-		if cfg.maxResponseBytes > 0 {
-			bodySource = io.LimitReader(resp.Body, cfg.maxResponseBytes)
-		}
-
 		if cl != "" {
 			// Known size — report it as upstream metadata either way.
 			w.Header().Set("X-Upstream-Content-Length", cl)
+		}
+
+		if bodiless {
+			w.WriteHeader(resp.StatusCode)
+		} else if cl != "" {
+			var bodySource io.Reader = resp.Body
+			if cfg.maxResponseBytes > 0 {
+				bodySource = io.LimitReader(resp.Body, cfg.maxResponseBytes)
+			}
 
 			// If the upstream body is larger than the cap we are about to
 			// truncate it. Forwarding the original Content-Length would then
@@ -1631,34 +1663,22 @@ func proxyHandler(cfg *config, client *http.Client) http.Handler {
 			if _, err := io.Copy(w, bodySource); err != nil {
 				log.Printf("warn: error streaming response body: %v", err)
 			}
-		} else if ce != "" {
-			// Compressed but chunked — buffer to count transfer size. Because
-			// the whole (capped) body is read before WriteHeader, a cut can
-			// still be announced here, unlike in the plain streaming branch
-			// below. readCapped reads one byte past the cap to know.
-			bodyBytes, truncated, err := readCapped(resp.Body, cfg.maxResponseBytes)
-			if err != nil {
-				log.Printf("warn: error buffering response body: %v", err)
+		} else {
+			// No Content-Length is set here: net/http frames the buffered
+			// bytes itself. The counted transfer size is reported for a
+			// compressed body only; a plain one may have been decompressed by
+			// the transport, and its size is what the caller receives anyway.
+			// On truncation it is the cap, i.e. a lower bound.
+			if ce != "" {
+				w.Header().Set("X-Upstream-Content-Length", strconv.Itoa(len(buffered)))
 			}
-			// No upstream Content-Length reaches the client in this branch
-			// (cl == ""); make sure none is sent, so net/http frames the
-			// buffered bytes itself and never promises more than delivered.
-			w.Header().Del("Content-Length")
-			// On truncation this is the cap, i.e. a lower bound of the size.
-			w.Header().Set("X-Upstream-Content-Length", strconv.Itoa(len(bodyBytes)))
 			if truncated {
 				w.Header().Set("X-Upstream-Truncated", "1")
-				log.Printf("warn: chunked %s body truncated to %d bytes", ce, cfg.maxResponseBytes)
+				log.Printf("warn: upstream body without Content-Length truncated to %d bytes", cfg.maxResponseBytes)
 			}
 			w.WriteHeader(resp.StatusCode)
-			if _, err := w.Write(bodyBytes); err != nil {
+			if _, err := w.Write(buffered); err != nil {
 				log.Printf("warn: error writing response body: %v", err)
-			}
-		} else {
-			// No compression, no Content-Length — just stream.
-			w.WriteHeader(resp.StatusCode)
-			if _, err := io.Copy(w, bodySource); err != nil {
-				log.Printf("warn: error streaming response body: %v", err)
 			}
 		}
 	})
