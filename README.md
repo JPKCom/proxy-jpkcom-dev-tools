@@ -9,7 +9,7 @@ It binds exclusively to `127.0.0.1` and allows your web applications to fetch ex
 
 ```
 Browser (your online tool)
-    ↕  HTTP → localhost:PORT  (with X-Proxy-Token header)
+    ↕  HTTP → 127.0.0.1:PORT  (with X-Proxy-Token header)
 localproxy
     ↕  HTTP/HTTPS
 External websites
@@ -62,8 +62,11 @@ grep localproxy-macos-apple-silicon SHA256SUMS | shasum -a 256 -c
 Select-String localproxy-windows-amd64.exe .\SHA256SUMS
 ```
 
-The binaries are not signed; the checksums show that the file is the one the
-release build produced.
+The check finds a damaged or incomplete download, nothing more. `SHA256SUMS` is
+an unsigned file next to the binaries: anyone who could replace a binary in the
+release could replace its checksum as well. It does not prove who built the
+file, and the binaries are not signed either. If you need that certainty,
+[build from source](#build-from-source).
 
 ### Windows: first start
 
@@ -119,7 +122,7 @@ above).
 Output:
 ```
 ╔══════════════════════════════════════════════════════════════════╗
-║              localproxy v1.4.1  —  ready                         ║
+║              localproxy v1.5.0  —  ready                         ║
 ╠══════════════════════════════════════════════════════════════════╣
 ║  Address  :  http://127.0.0.1:54321                              ║
 ║  Token    :  a3f8c2...                                           ║
@@ -134,10 +137,37 @@ Output:
 ╚══════════════════════════════════════════════════════════════════╝
 ```
 
+Use the address exactly as the banner shows it: `http://127.0.0.1:PORT`, not
+`http://localhost:PORT` ([why](#always-use-http127001port)).
+
+**Stop:** press Ctrl+C. Running requests are cancelled at once; the proxy exits
+after at most about 3 seconds. A second Ctrl+C ends the process immediately.
+
 ### Production: Restrict allowed origins
 
 ```bash
 ./localproxy --origin https://yourtool.example.com
+```
+
+The value must equal the `Origin` header the browser sends (only upper and lower
+case do not matter), so write it as the browser does: scheme and host, a port only if it is
+not the default one, no path and **no slash at the end**. Several origins are
+separated by commas.
+
+Without `--origin`, every website may use the proxy (the token is still
+required). Since v1.5.0 the banner has a `WARNING` line when
+
+- `--origin` is given but empty — typically an unset variable in a script. The
+  proxy still starts, and **every** website is allowed.
+- a value can never match (`https://yourtool.example.com/`, `yourtool.example.com`,
+  `*`, `https://yourtool.example.com:443`, quotation marks inside the value). The
+  line says what to change. The value itself is not corrected.
+
+If a tool says it cannot reach the proxy although it is running, look at the
+terminal: since v1.5.0 the proxy logs each rejected origin once.
+
+```
+rejected origin "https://yourtool.example.com": not listed in --origin (logged once per origin)
 ```
 
 ### Custom DNS servers
@@ -152,14 +182,36 @@ Output:
 
 By default, localproxy uses **Cloudflare (1.1.1.1)** and **Google (8.8.8.8)** for DNS resolution — independent of the host system's DNS configuration. This ensures consistent results across machines. Use `--dns system` to fall back to the OS resolver (e.g. `/etc/resolv.conf`).
 
-> **Note:** The `--dns` flag accepts addresses with or without port. If no port is specified, `:53` (standard DNS port) is appended automatically. So `--dns "1.1.1.1,8.8.8.8"` and `--dns "1.1.1.1:53,8.8.8.8:53"` are equivalent. The startup banner always shows the normalized form with port.
+> **Note:** The `--dns` flag accepts addresses with or without port. If no port is specified, `:53` (standard DNS port) is appended automatically. So `--dns "1.1.1.1,8.8.8.8"` and `--dns "1.1.1.1:53,8.8.8.8:53"` are equivalent. IPv6 addresses work with and without brackets (`2620:fe::fe`, `[2620:fe::fe]`); with a port the brackets are required (`[2620:fe::fe]:53`). The startup banner always shows the normalized form with port.
+
+**Failover (since v1.5.0).** The first server in the list gets every query. When
+it fails — no connection, no answer within 2 seconds, or an error of the server
+itself such as `SERVFAIL` or `REFUSED` — the next one takes over and stays in
+use until it fails, too. A dead server therefore costs about 2 seconds once.
+"No such name" is a proper answer, not a failure. With a single server there is
+nobody to move on to, so the normal timeout of the resolver applies. With three
+or more servers and two dead ones in a row, a single lookup can still fail; the
+next one goes to the server after them. (Up to v1.4.1 the queries rotated
+through the list, so one dead server slowed down or broke nearly every request.)
+
+All servers in the list must know the same names and look up any name
+(recursive servers). Do not mix a company DNS with a public one: after a single
+failure of the first server the proxy stays on the second, where internal names
+do not exist. For internal names use `--dns system` or list only the company's
+servers.
+
+**Checked at start-up (since v1.5.0).** An entry that can never work — an
+invalid port, or something that is neither an IP address nor a host name —
+aborts the start with a message. A name without a dot, such as the typo
+`--dns sytem`, is accepted as the host name of a DNS server but gets a `WARNING`
+line in the banner.
 
 ### All options
 
 ```
 --port            int     TCP port to listen on (0 = random free port)        [default: 0]
 --origin          string  Allowed origins, comma-separated
---timeout         int     Upstream request timeout in seconds                  [default: 30]
+--timeout         int     Upstream request timeout in seconds (1 to 86400)     [default: 30]
 --max-mb          int64   Maximum upstream response size in MB (0 = unlimited) [default: 50]
 --dns             string  DNS servers, comma-separated, or "system" for OS defaults [default: "1.1.1.1,8.8.8.8"]
 --allow-any-host          Accept a non-localhost Host header (not recommended)
@@ -169,7 +221,13 @@ By default, localproxy uses **Cloudflare (1.1.1.1)** and **Google (8.8.8.8)** fo
 ```
 
 `--port`, `--timeout` and `--max-mb` are validated at startup; an out-of-range
-value aborts with a message instead of failing later in a confusing way.
+value aborts with a message instead of failing later in a confusing way. The
+upper limit of `--timeout` (86400 seconds, one day) is new in v1.5.0.
+
+`--max-mb` limits the **body** of one response. Response headers have a fixed
+limit of 256 KiB per response (since v1.5.0). With `--max-mb 0` nothing limits
+the memory a single response can take until it ends or `--timeout` expires — see
+[Bodies on `/proxy`](#bodies-on-proxy-buffering-size-and-memory).
 
 **Quote every value** — lists, paths, patterns. bash and zsh expand `*` and
 `[…]` (`[fd00::5]` fails with "no matches found"), and PowerShell turns an
@@ -233,7 +291,9 @@ methods, see [Target authentication](#target-authentication-since-v140).)
 - **IPv6 always in brackets** (`[fd00::5]`, `[fd00::/64]:8443`); `fd00::5:8443`
   would be a different address, so it is refused.
 - **Names reach loopback only.** A name entry connects only to `127.0.0.0/8` or
-  `::1`, even if DNS says otherwise — plain DNS can be forged in a café Wi-Fi. A
+  `::1`, even if DNS says otherwise — plain DNS can be forged in a café Wi-Fi.
+  (Since v1.5.0 also to a *public* address of the machine the proxy runs on,
+  which is blocked otherwise — see [SSRF protection](#ssrf-protection).) A
   LAN address is reachable only when it also lies in an IP or CIDR entry:
   `--allow-local "wp.intranet.example,10.0.5.0/24"`. A name that is not on the
   list stays blocked, whatever it resolves to (DNS rebinding gains nothing).
@@ -252,8 +312,9 @@ methods, see [Target authentication](#target-authentication-since-v140).)
   (Elasticsearch), 10250 (kubelet), 11211 (memcached), 27017 (MongoDB).
 - **Always blocked**, whatever the list says: link-local and cloud metadata
   (`169.254.0.0/16`, `fd00:ec2::254`, `100.100.100.200`), documentation and
-  benchmark ranges, multicast, reserved space, NAT64/6to4, and the proxy's own
-  port on loopback.
+  benchmark ranges, multicast, reserved space, IPv6 forms that embed an IPv4
+  address (6to4, Teredo, NAT64 of a blocked address, …), and the proxy's own port
+  on loopback.
 - **Requires `--origin`**, and every `--origin` must then be an `https` origin
   without a path (`https://host[:port]`), or `http://localhost[:port]` /
   `http://127.0.0.1[:port]`. It cannot be combined with `--allow-any-host`.
@@ -344,6 +405,32 @@ localproxy-windows-amd64.exe --origin "https://www.jpkc.com" --port 8765 --token
 | `GET /version` | No | Version info as JSON: version, license, author, repo; since v1.4.0 also `capabilities`, `localTargets`, `tokenPersistent`, `limits` |
 | `GET /version?challenge=<64 hex>` | No | Same, plus `proof` — shows that the proxy holds your token, without sending it (since v1.4.0) |
 
+### The `url` parameter
+
+`url` must be an absolute http or https URL, encoded with
+`encodeURIComponent()`. All three endpoints treat it the same way (since
+v1.5.0):
+
+- **Fragment:** everything from the first `#` is dropped before the request, as
+  a browser does. `https://example.com/doc#section` requests `/doc`, and `url`,
+  `finalUrl` and `X-Upstream-Final-URL` show it without `#section`. A literal
+  `#` in a path must be written as `%23` inside the target URL.
+- **Spaces in the query** are sent as `%20`, also in redirect targets.
+- **Userinfo** (`https://user:pass@host/`) counts as credentials — see
+  [Target authentication](#target-authentication-since-v140).
+
+### Always use `http://127.0.0.1:PORT`
+
+The proxy listens on the IPv4 address `127.0.0.1` and nowhere else. It also
+*answers* requests that name it `localhost`, but a tool should not use that
+name: `localhost` can lead to `[::1]`, the IPv6 loopback address, and this is
+never the proxy. Another program on the same computer may listen there on the
+same port number. If it passes `/version?challenge=…` on to the real proxy, the
+`proof` it returns is genuine — the proof covers the port, not the address — and
+the tool would then send its token to that program. So rewrite the address a
+user enters before you use it, as the examples below do. The JPKCom Tools do
+this themselves.
+
 ### `/version`: capabilities and proof (since v1.4.0)
 
 ```json
@@ -352,7 +439,7 @@ localproxy-windows-amd64.exe --origin "https://www.jpkc.com" --port 8765 --token
   "license": "GPL-2.0-or-later",
   "repo": "https://github.com/JPKCom/proxy-jpkcom-dev-tools",
   "url": "https://www.jpkc.com/",
-  "version": "v1.4.1",
+  "version": "v1.5.0",
   "capabilities": ["follow", "diag", "inspect-get", "no-location", "error-type",
                    "target-auth", "allow-local", "token-file", "error-reason", "proof"],
   "localTargets": false,
@@ -400,10 +487,17 @@ localproxy-windows-amd64.exe --origin "https://www.jpkc.com" --port 8765 --token
   taken the port while the proxy was not running, it cannot compute the
   proof — and it cannot pass on a proof it fetched from the real proxy on
   another port either (with `--token-file` but without `--port`, the token
-  stays the same while the port changes). The HMAC reveals nothing about the
-  token. Example in the browser:
+  stays the same while the port changes). It does not protect against a program
+  on the **same** port of another loopback address, such as `[::1]` — hence the
+  first lines of the example, and
+  [always use `http://127.0.0.1:PORT`](#always-use-http127001port). The HMAC
+  reveals nothing about the token. Example in the browser:
 
   ```javascript
+  const address = new URL(ENTERED_ADDRESS);  // e.g. "http://localhost:8765"
+  address.hostname = "127.0.0.1";            // the only address the proxy listens on
+  const PROXY_BASE = address.origin;         // "http://127.0.0.1:8765"
+
   const enc = new TextEncoder();
   const challenge = Array.from(crypto.getRandomValues(new Uint8Array(32)),
     b => b.toString(16).padStart(2, "0")).join("");
@@ -429,8 +523,8 @@ Every `/proxy` response includes upstream connection metadata as custom headers:
 | `X-Upstream-IP` | `93.184.216.34` | Resolved IP address of the upstream server |
 | `X-Upstream-Timing` | `dns=12;tcp=45;ssl=23;ttfb=156;total=234` | Connection timing breakdown in milliseconds |
 | `X-Upstream-Content-Encoding` | `gzip` | Original `Content-Encoding` from upstream |
-| `X-Upstream-Content-Length` | `34567` | Transfer size in bytes (from `Content-Length`, or counted for compressed chunked responses — then the capped size when `X-Upstream-Truncated` is set) |
-| `X-Upstream-Truncated` | `1` | Present only when the body exceeded `--max-mb` and was cut short. Not set for a chunked body **without** `Content-Encoding` (see the v1.3.0 known limitations) |
+| `X-Upstream-Content-Length` | `34567` | Transfer size in bytes: the target's `Content-Length`, or counted for a compressed body without one (then the capped size when `X-Upstream-Truncated` is set). Absent for an uncompressed body without `Content-Length`, and for HEAD, 204 and 304 unless the target sent the header |
+| `X-Upstream-Truncated` | `1` | Present only when the body exceeded `--max-mb` and was cut short — since v1.5.0 for every kind of body. Never on HEAD, 204 or 304, which have no body to cut |
 | `X-Upstream-Location` | `https://www.example.com/` | On any 3xx: the target's last `Location` value, resolved against the URL that returned it (absolute, http/https only, userinfo dropped); absent when there is no usable `Location`. Replaces `Location`, which is never forwarded |
 | `X-Upstream-Final-URL` | `https://www.example.com/` | With `follow=1` only: the URL the returned response came from |
 | `X-Upstream-Redirects` | `1` | With `follow=1` only: how many redirects were followed (`0` if none) |
@@ -442,7 +536,7 @@ All upstream response headers are readable by JavaScript — `Access-Control-Exp
 Every `X-Upstream-*` header comes from the proxy. Since v1.4.0 a target that
 sends such a header itself (e.g. a forged `X-Upstream-Location`) has it dropped.
 
-**Timing values:** `dns` = DNS lookup, `tcp` = TCP connect, `ssl` = TLS handshake, `ttfb` = time to first byte (measured from the start of the request), `total` = total request time. Every request uses a fresh connection, so all timing phases are always populated.
+**Timing values:** `dns` = DNS lookup, `tcp` = TCP connect, `ssl` = TLS handshake, `ttfb` = time to first byte (measured from the start of the request), `total` = time until the response headers were there (the body transfer is not included). A phase the request did not go through is `0`: no DNS lookup for an IP address, no TLS on `http`. Connections are not kept for later requests, but parallel requests to the same HTTP/2 host may share one; then the phases are `0` for a request that was handed a connection another one had opened. `X-Upstream-IP` is always the address of the connection really used.
 
 ### Redirects on `/proxy`
 
@@ -477,6 +571,28 @@ curl -sD- -o /dev/null -H "X-Proxy-Token: $TOKEN" \
 # X-Upstream-Final-Url: https://www.example.com/robots.txt
 # X-Upstream-Redirects: 2
 ```
+
+### Bodies on `/proxy`: buffering, size and memory
+
+- **With a `Content-Length` from the target** the body is streamed. If the
+  transfer breaks off, the headers have already gone out, so the browser sees a
+  network error (`fetch()` or `.text()` rejects).
+- **Without one** (chunked, or HTTP/2 without the header) the proxy reads the
+  whole body, up to `--max-mb`, before it sends the first byte (since v1.5.0;
+  before, only compressed bodies). Only this way can it still report a failure:
+  a transfer that breaks off is a JSON `502` (usually `upstream_error`), an
+  expired `--timeout` a JSON `504 timeout`. Up to v1.4.1 the caller got the part
+  that had arrived, as a complete-looking `200`.
+- **No live streams.** `/proxy` is not meant for server-sent events or other
+  responses that arrive bit by bit: nothing is passed on while they run, and an
+  endless one ends as `504` after `--timeout`.
+- **Memory.** A buffered body stays in memory until it is delivered, and
+  parallel requests add up. With `--max-mb 0` there is no upper limit other than
+  what arrives within `--timeout`.
+- **POST:** the target receives the `Content-Length` of the browser's request
+  (since v1.5.0; before, every body was sent chunked, which some servers
+  refuse). A client that stops sending its body gets a `504` about one second
+  after `--timeout`.
 
 ---
 
@@ -536,7 +652,8 @@ X-Target-Origin: https://wp.example
   up in `X-Upstream-Final-URL`, JSON or a log. GET and HEAD authenticate as
   before (now also on same-origin redirect hops; a hop to another origin goes on
   without it), POST and writing method overrides are refused, and `/proxy`
-  answers with `no-store` and `X-Upstream-Auth`. Userinfo together with
+  answers with `no-store` and `X-Upstream-Auth`; since v1.5.0 `/inspect` and
+  `/page` send `Cache-Control: no-store` in that case, too. Userinfo together with
   `X-Target-Authorization` is refused (`userinfo`).
 
 **What "read only" means here:** the proxy blocks writing HTTP methods and
@@ -577,7 +694,7 @@ Without `body=1`, the proxy sends a HEAD request upstream (faster, no body downl
 
 With `get=1`, the proxy skips the HEAD and sends that headers-only GET straight away. Some servers answer HEAD with fewer headers than GET — `www.google.com`, for example, sends `Strict-Transport-Security` only on GET — so a security-header check should use `get=1`. It is also what the PHP proxy of the JPKCom Tools puts on the wire for a headers-only fetch (cURL `CURLOPT_CUSTOMREQUEST "GET"` plus `CURLOPT_NOBODY`). As with the fallback, the body is closed unread and the connection is dropped (keep-alives are disabled), so the page is never downloaded.
 
-With `body=1`, the proxy first sends an untraced HEAD with the browser's full `Accept-Encoding` to learn the server's preferred compression, then a GET with `Accept-Encoding: gzip, deflate`. It decompresses the body (gzip/deflate) and includes the plain text in the JSON; `timing` and `ip` describe that GET. The HEAD-detected `Content-Encoding` is restored in the `headers` map. The body is capped at `--max-mb`, on the wire and after decoding, and cut on a UTF-8 character boundary. A registered encoding the standard library cannot decode (br, zstd, compress, dcb, dcz, …), stacked encodings (`gzip, br`) or a corrupt stream set `decodeError: true`, and `body` then holds only what was decoded — never raw compressed bytes. An unregistered token (`none`, `UTF-8`, …) is treated as a mislabelled plain body: passed through if it is valid UTF-8, otherwise `decodeError: true` and an empty `body` (see [Compression](#compression)).
+With `body=1`, the proxy first sends an untraced HEAD with the browser's full `Accept-Encoding` to learn the server's preferred compression, then a GET with `Accept-Encoding: gzip, deflate`. Since v1.5.0 that HEAD may take at most a third of `--timeout`, and never more than 5 seconds; for a server that does not answer HEAD, `Content-Encoding` is then that of the GET. It decompresses the body (gzip/deflate) and includes the plain text in the JSON; `timing` and `ip` describe that GET. The HEAD-detected `Content-Encoding` is restored in the `headers` map. The body is capped at `--max-mb`, on the wire and after decoding, and cut on a UTF-8 character boundary. A registered encoding the standard library cannot decode (br, zstd, compress, dcb, dcz, …), stacked encodings (`gzip, br`) or a corrupt stream set `decodeError: true`, and `body` then holds only what was decoded — never raw compressed bytes. An unregistered token (`none`, `UTF-8`, …) is treated as a mislabelled plain body: passed through if it is valid UTF-8, otherwise `decodeError: true` and an empty `body` (see [Compression](#compression)).
 
 ### Response
 
@@ -679,9 +796,11 @@ With `body=1`, the proxy first sends an untraced HEAD with the browser's full `A
 | `body` | string | Response body (only present when `body=1` is requested) |
 | `method` | string | `"HEAD"`, or `"GET"` with `body=1`, with `get=1`, or after the target refused HEAD with 405/501 |
 | `location` | string | 3xx only: the last `Location` value resolved against the target URL (RFC 3986) — absolute, http/https only, userinfo dropped. Absent when there is no usable `Location`; the raw value stays in `headers` |
-| `truncated` | bool | `body=1`: the body hit `maxBodySize` |
+| `truncated` | bool | `body=1`: the body is incomplete — it hit `maxBodySize`, or (since v1.5.0) its transfer broke off; `bodyError` tells the two apart |
 | `maxBodySize` | int | The `--max-mb` cap in bytes; `0` means unlimited |
 | `decodeError` | bool | `body=1`: the `Content-Encoding` could not be decoded (br, zstd, stacked, corrupt, or an unknown token with a non-UTF-8 body). Only present when `true` |
+| `bodyError` | object | `body=1`, since v1.5.0: `{error, message, status, type}` when the transfer broke off **after** the headers had arrived (connection closed, `--timeout`). `body` holds the part received, `truncated` is `true`, `decodeError` is absent. Only present in that case |
+| `invalidUtf8` | bool | `body=1`, since v1.5.0: the body is not valid UTF-8 — typically a page in ISO-8859-1 or windows-1252. Every invalid byte reads U+FFFD in `body`; the text is not converted. Only present when `true` |
 | `error` | object | `diag=1` only, when the upstream request failed: `{error, message, status, type}` as in [Error responses](#error-responses) |
 
 #### `ssl` object
@@ -697,20 +816,29 @@ The first twelve fields are the original v1.0 shape and keep Go's naming; the re
 | `daysLeft` | Whole days until the leaf expires, floored — negative once expired |
 | `sans` | DNS names, then IP addresses |
 | `chain` | The certificates as the server sent them, leaf first (max. 10) — see below |
-| `signatureAlgorithm`, `publicKeyAlgorithm` | Go names: `"SHA256-RSA"`, `"ECDSA"` |
+| `signatureAlgorithm`, `publicKeyAlgorithm` | Go names: `"SHA256-RSA"`, `"ECDSA"`; an unsupported signature algorithm is `"Unknown"` (`"0"` up to v1.4.1) |
 | `protocol` | TLS version in OpenSSL notation: `"TLSv1"`, `"TLSv1.1"`, `"TLSv1.2"`, `"TLSv1.3"`. `""` when no handshake state is known (`certSource: "verify-error"`) |
 | `cipher` | OpenSSL name of the negotiated suite, e.g. `"ECDHE-RSA-AES128-GCM-SHA256"` |
 | `cipherSuite` | IANA name, e.g. `"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"` |
 | `bits` | Symmetric strength of the suite |
 | `verified` | The content connection passed verification against the system trust store |
 | `valid` | Same value as `verified`, under the name the PHP proxy's SEO report uses |
-| `error` | Why verification failed, in OpenSSL's verify-result wording: `"Certificate has expired"`, `"Certificate is not yet valid"`, `"Hostname mismatch"`, `"Self-signed certificate"`, `"Self-signed certificate in chain"`, `"Unable to get local issuer certificate"`, `"Certificate not trusted"`, `"TLS protocol not supported"`, `"TLS handshake failed"`. `null` if verified |
+| `error` | Why verification failed, in OpenSSL's verify-result wording: `"Certificate has expired"`, `"Certificate is not yet valid"`, `"Hostname mismatch"`, `"Self-signed certificate"`, `"Self-signed certificate in chain"`, `"Unable to get local issuer certificate"`, `"Certificate not trusted"`, `"CA signature digest algorithm too weak"` (since v1.5.0, see [Error responses](#error-responses)), `"TLS protocol not supported"`, `"TLS handshake failed"`. `null` if verified |
 | `errorType` | The classified failure — the same text as `error.type` (see [Error responses](#error-responses)). `null` if verified |
 | `hostMatch` | Whether the leaf covers the requested host (RFC 6125: SANs, or the subject if there are none; `*.` matches exactly one label; IPs compared as IPs). `null` when the host is unknown or not ASCII |
-| `selfSigned` | The leaf is self-issued and its self-signature is valid |
-| `issues` | `[{ "type": "error" \| "warning", "msg": "…" }]` — expired / not yet valid / expires within 14 days, host not covered, self-signed, weak signature algorithm (MD5, SHA-1; self-signed roots exempt), RSA key below 2048 bit, no intermediate sent, broken chain or wrong order. Same rules and English messages as the PHP proxy |
+| `selfSigned` | The leaf's own key made its signature. A certificate that merely carries its CA's name is not self-signed |
+| `issues` | `[{ "type": "error" \| "warning", "msg": "…" }]` — expired / not yet valid / expires within 14 days, host not covered, self-signed, weak signature algorithm (MD5, SHA-1; self-signed roots exempt), RSA key below 2048 bit, no intermediate sent, broken chain or wrong order. Same rules and English messages as the PHP proxy, plus three entries of its own since v1.5.0 — see below |
 | `certSource` | Where the chain came from: `"connection"` (the verified connection), `"probe"` (the [TLS diagnostic probe](#tls-diagnostic-probe)) or `"verify-error"` (the unverified chain attached to the verification error, when the probe failed) |
 | `probeError` | Only present when the probe failed: a generic note; details go to the proxy's terminal |
+
+**Issues that explain a verdict (since v1.5.0).** The verdict itself is
+unchanged; these entries say what it leaves open:
+
+| `msg` | When |
+|---|---|
+| `The certificate has no matching subjectAltName of the right type — browsers ignore the CN and expect an IP address as an IP entry, so they reject it.` | `diag=1`: the verdict is a host-name error although `hostMatch` is `true` |
+| `The certificate chain is also not trusted: <reason>.` | `diag=1`: the certificate is expired, not yet valid or for another host, **and** its chain does not lead to a trusted root. Go stops at the first fault, so the second one was not visible before |
+| `<subject>: the signature could not be checked (algorithm or key type not supported by localproxy).` | A signature algorithm or key type Go does not support; `signatureValid` is then `null` |
 
 #### `chain` entries
 
@@ -719,16 +847,16 @@ The first twelve fields are the original v1.0 shape and keep Go's naming; the re
 | `subject`, `issuer` | First `CN`, else first `O`, else `"Unknown"` |
 | `position` | 1-based position in the served chain |
 | `label` | `"Server certificate"`, `"Intermediate CA"`, `"Root CA (self-signed)"`, `"Cross-signed root (acts as intermediate)"` or `"Certificate"` |
-| `signatureValid` | Whether the next certificate (or, for a self-issued one, the certificate itself) signed it; `null` when the issuer was not sent |
+| `signatureValid` | `true`: signed by its own key or by the next certificate. `false`: checked, and wrong. `null`: not checkable — the issuer was not sent, or Go does not support the algorithm or key type (then `issues` says so) |
 | `subjectOrg`, `issuerOrg` | First `O`, or `null` |
-| `subjectDN`, `issuerDN` | Full name in DER order, e.g. `"C=US, O=Let's Encrypt, CN=R3"` |
+| `subjectDN`, `issuerDN` | Full name in DER order, e.g. `"C=US, O=Let's Encrypt, CN=R3"`; an attribute without a known short name appears as its OID |
 | `selfIssued`, `isCA` | Subject equals issuer; basic constraints say CA |
 | `validFrom`, `validUntil` | `"YYYY-MM-DD hh:mm:ss UTC"` |
 | `validFromTs`, `validUntilTs` | Unix seconds |
 | `daysLeft` | Floored, negative once expired |
 | `serial` | Upper-case hex pairs, `"04:A1:3F:…"` |
-| `signatureAlgorithm` | OpenSSL long name: `sha256WithRSAEncryption`, `ecdsa-with-SHA256`, `rsassaPss`, `ED25519`, … |
-| `key` | `"RSA 2048 bit"`, `"EC P-256 (256 bit)"`, `"Ed25519"`, `"DSA 1024 bit"` or `"Unknown"` |
+| `signatureAlgorithm` | OpenSSL long name: `sha256WithRSAEncryption`, `ecdsa-with-SHA256`, `rsassaPss`, `ED25519`, …; `Unknown` if Go does not support it |
+| `key` | `"RSA 2048 bit"`, `"EC P-256 (256 bit)"`, `"Ed25519"`, `"DSA 1024 bit"`, `"ML-DSA-65"` (also 44 and 87, since v1.5.0) or `"Unknown"` |
 | `keyBits` | RSA key size, `null` for other key types |
 | `sans` | DNS names, then IP addresses |
 | `sha256`, `sha1` | Fingerprints, upper-case hex pairs |
@@ -883,12 +1011,14 @@ without `diag`.
 | `timing` | object | Connection timing of the final GET request (ms) |
 | `ip` | string | IP of the final server — on failure, of the server that failed |
 | `size` | int | Decompressed body size in bytes |
-| `transferSize` | int | Transfer size in bytes: the upstream `Content-Length` when sane, else the bytes received |
-| `contentEncoding` | string | Server's preferred compression (from HEAD probe) |
+| `transferSize` | int | Transfer size in bytes: the upstream `Content-Length` when sane and the transfer was complete, else the bytes received |
+| `contentEncoding` | string | Server's preferred compression, as the last request of the redirect trace saw it (a HEAD, or a GET if the server refuses HEAD) |
 | `error` | object / null | `{error, message, status, type}` if the request failed — see [Error responses](#error-responses) |
-| `truncated` | bool | The body hit `maxBodySize` |
+| `truncated` | bool | The body is incomplete: it hit `maxBodySize`, or (since v1.5.0) its transfer broke off; `bodyError` tells the two apart |
 | `maxBodySize` | int | The `--max-mb` cap in bytes; `0` means unlimited |
 | `decodeError` | bool | The `Content-Encoding` could not be decoded (br, zstd, stacked, corrupt, or an unknown token with a non-UTF-8 body); `html` holds only what was decoded. Only present when `true` |
+| `bodyError` | object | Since v1.5.0: `{error, message, status, type}` when the transfer of the final page broke off **after** its headers had arrived (connection closed, timeout). `html` holds the part received, `truncated` is `true`, `decodeError` is absent, and `error` stays `null` — the page was reached. Only present in that case |
+| `invalidUtf8` | bool | Since v1.5.0: the page is not valid UTF-8 — typically ISO-8859-1 or windows-1252. Every invalid byte reads U+FFFD in `html`; the text is not converted. Only present when `true` |
 
 **Redirect chain hops:**
 
@@ -902,6 +1032,10 @@ without `diag`.
 | `error` | Why the chain stopped here, e.g. `"tls_error: TLS certificate verification failed"` or `"redirect loop detected"` |
 | `errorCategory` | The error code of a failed hop: `tls_error`, `dns_error`, `connection_error`, `timeout`, `upstream_error`, `blocked_target`, `redirect_loop`, `too_many_redirects`, `bad_request` |
 | `errorType` | `tls_error` hops only: the classified failure (`"Certificate expired"`, …) |
+
+A 3xx without a `Location` (300, 304, a misconfigured 301 or 302) leads nowhere
+and is the final page: it appears once, as the last hop with `method: "GET"`
+(up to v1.4.1 it was listed twice).
 
 **When the chain stops early** — a transport error, a loop, more than 20
 redirects, a private or non-http(s) redirect target, an unparseable `Location`
@@ -947,10 +1081,9 @@ with its own code and the chain is returned as traced, without a final hop.
 
 ### How it works
 
-1. **Phase 1 — Redirect chain:** HEAD requests trace each redirect hop, recording timing, IP, status, headers and the certificate summary per hop. A server that refuses HEAD with 405/501 is asked again with GET (body closed unread). The next URL is the last `Location` value resolved per RFC 3986; it must be http/https and passes the SSRF pre-check before it is requested. Loops are detected. Up to 20 redirects are followed (like the Fetch standard); if the 21st request redirects again, the chain stops with `too_many_redirects` and the URL it points to is not requested. Each hop has its own `--timeout`, all of them share the overall budget of `3 × --timeout`.
-2. **Phase 2 — Encoding probe:** An untraced HEAD request with the browser's full `Accept-Encoding` detects the server's true preferred compression (e.g. `zstd`, `br`).
-3. **Phase 3 — Page fetch:** A GET request with `Accept-Encoding: gzip, deflate` downloads the body under the `--max-mb` cap, which is decompressed via stdlib. The HEAD-detected encoding is reported in `contentEncoding` and the `headers` map.
-4. **Diagnosis (`diag=1` only):** if phase 1 or 3 failed with a `tls_error`, the [TLS diagnostic probe](#tls-diagnostic-probe) reads the failing server's certificate chain, protocol and cipher.
+1. **Phase 1 — Redirect chain:** HEAD requests trace each redirect hop, recording timing, IP, status, headers and the certificate summary per hop. A server that refuses HEAD with 405/501 is asked again with GET (body closed unread). The next URL is the last `Location` value resolved per RFC 3986; it must be http/https and passes the SSRF pre-check before it is requested. Loops are detected. Up to 20 redirects are followed (like the Fetch standard); if the 21st request redirects again, the chain stops with `too_many_redirects` and the URL it points to is not requested. Each hop has its own `--timeout`, all of them share the overall budget of `3 × --timeout`. These requests carry the browser's full `Accept-Encoding`, so the last one also shows the server's true preferred compression (e.g. `zstd`, `br`). Up to v1.4.1 a separate HEAD asked the final URL for that a second time.
+2. **Phase 2 — Page fetch:** A GET request with `Accept-Encoding: gzip, deflate` downloads the body under the `--max-mb` cap, which is decompressed via stdlib. The encoding seen in phase 1 is reported in `contentEncoding` and the `headers` map.
+3. **Diagnosis (`diag=1` only):** if phase 1 or 2 failed with a `tls_error`, the [TLS diagnostic probe](#tls-diagnostic-probe) reads the failing server's certificate chain, protocol and cipher.
 
 ---
 
@@ -991,9 +1124,9 @@ Where the error object appears:
 | `blocked_target` | 403 / 502 | Target resolves to a private or reserved address (since v1.4.0 with `reason`, see below). **403** when the SSRF pre-check catches it — the URL itself, or a redirect target on `/proxy?follow=1`. **502** (with `type` `Blocked target`) when the pre-check passed but the dialer blocks the connection after DNS resolution (e.g. DNS rebinding) on `/proxy` or `/inspect`. On `/page` a private redirect target, one with a scheme other than http/https, or a dialer block (inline, `status` 502) |
 | `method_not_allowed` | 405 | HTTP method not accepted on this endpoint |
 | `dns_error` | 502 | Hostname could not be resolved |
-| `tls_error` | 502 | Any TLS failure: certificate (expired, hostname mismatch, unknown CA) **or** handshake (no mutually supported protocol version or cipher suite, peer alert, target not speaking TLS) |
-| `connection_error` | 502 | TCP connection failed |
-| `upstream_error` | 502 | Any other upstream failure |
+| `tls_error` | 502 | Any TLS failure: certificate (expired, hostname mismatch, unknown CA, insecure signature algorithm) **or** handshake (no mutually supported protocol version or cipher suite, peer alert, target not speaking TLS, and since v1.5.0 a target that drops the connection in the middle of the handshake) |
+| `connection_error` | 502 | TCP connection failed, or was reset after it had been made (see `type`) |
+| `upstream_error` | 502 | Any other upstream failure — for example a transfer that breaks off, response headers above 256 KiB, or a final status below 200 (all since v1.5.0) |
 | `redirect_loop` | 502 | `/page` only: the redirect chain returned to a URL already visited |
 | `too_many_redirects` | 502 | `/page` only: more than 20 redirects (the 21st request redirected again) |
 | `timeout` | 504 | Upstream request timed out — the request's own deadline, the `/page` budget, or a DNS-lookup, dial, TLS-handshake or response-header timeout of the transport |
@@ -1020,9 +1153,9 @@ stays display text. Where to find it:
 | `auth_refused` | `userinfo` | userinfo in the `url` together with `X-Target-Authorization` |
 | `auth_refused` | `origin_mismatch` | the `url` is not on the origin in `X-Target-Origin` |
 | `auth_refused` | `insecure_scheme` | credentials over `http` to a target that is not `--allow-local`, or whose connected address is not loopback |
-| `blocked_target` | `private` | a private address, and `--allow-local` is not set (the v1.3.0 case) |
+| `blocked_target` | `private` | a private address, or a name that resolves to a public address of the machine the proxy runs on (since v1.5.0), and `--allow-local` is not set |
 | `blocked_target` | `not_allowlisted` | `--allow-local` is set, but this target (name, port or address) is not on the list |
-| `blocked_target` | `always_blocked` | never reachable, with or without `--allow-local` (cloud metadata, link-local, reserved space, the proxy's own port) |
+| `blocked_target` | `always_blocked` | never reachable, with or without `--allow-local` (cloud metadata, link-local, reserved space, IPv6 forms that embed a blocked IPv4 address, the proxy's own port, and the machine's own public address when the `url` names it as an IP address) |
 | `blocked_target` | `redirect_into_local` | a redirect from a public URL to an `--allow-local` target |
 | `blocked_target` | `unsupported_scheme` | `/page`: a redirect to a scheme other than http/https |
 
@@ -1042,9 +1175,9 @@ URL itself, `method_not_allowed`) carry none.
 
 | Code | `type` |
 |---|---|
-| `tls_error` | The classified failure: `Certificate expired`, `Certificate not yet valid`, `Host name does not match the certificate`, `Self-signed certificate`, `Untrusted root certificate in the chain`, `Incomplete chain or unknown issuer`, `TLS protocol not supported` (no common protocol version, or a plain-HTTP server behind `https://`) or `TLS/SSL error` (anything else, e.g. a distrusted CA) |
+| `tls_error` | The classified failure: `Certificate expired`, `Certificate not yet valid`, `Host name does not match the certificate`, `Self-signed certificate`, `Untrusted root certificate in the chain`, `Incomplete chain or unknown issuer`, `TLS protocol not supported` (no common protocol version, or a plain-HTTP server behind `https://`) or `TLS/SSL error` (anything else, e.g. a distrusted CA, an aborted handshake, or a SHA-1/MD5 signature) |
 | `dns_error` | `Could not resolve host` |
-| `connection_error` | `Could not connect to host` |
+| `connection_error` | `Could not connect to host`, or since v1.5.0 `Connection interrupted` (the connection was made and then reset; the PHP proxy has no such text) |
 | `timeout` | `Connection timeout` |
 | `blocked_target` | `Blocked target` |
 | `redirect_loop` | `Redirect loop detected` |
@@ -1061,10 +1194,21 @@ expired request context was recognised; a dial timeout was reported as
 `connection_error`, a TLS-handshake or response-header timeout as
 `upstream_error`, and a timed-out DNS lookup as `dns_error`, all with 502.
 
+**Aborted handshakes and weak signatures (since v1.5.0).** Some servers and
+middleboxes answer a TLS handshake they do not like by closing or resetting the
+connection. That is a `tls_error` ("TLS handshake failed") now, so `diag=1` runs
+its probe; up to v1.4.1 it was `upstream_error` or `connection_error`. A
+certificate signed with SHA-1 or MD5 by a trusted CA gets the message "TLS
+certificate uses an insecure signature algorithm" instead of "signed by unknown
+authority". If the CA is not trusted either, the missing trust stays the
+verdict, and the weak algorithm is listed in `issues`. The proxy learns this from Go's own verifier, as used on Linux and BSD; the system
+verifiers of Windows and macOS give no such hint, so there the general text
+stays.
+
 ### JavaScript example
 
 ```javascript
-const PROXY_BASE = "http://127.0.0.1:8765"; // entered by user
+const PROXY_BASE = "http://127.0.0.1:8765"; // entered by user — never "localhost", see above
 const PROXY_TOKEN = "a3f8c2...";             // entered by user
 const HEADERS = { "X-Proxy-Token": PROXY_TOKEN };
 
@@ -1137,6 +1281,8 @@ async function analyzePage(targetUrl) {
   return response.json();
   // { url, finalUrl, status, httpVersion, headers, html, redirectChain, ssl,
   //   timing, truncated, maxBodySize, error, ... }
+  // since v1.5.0 also bodyError (transfer broke off, html is the first part)
+  // and invalidUtf8 (page in another charset) — only when they apply
 }
 
 // Test connection
@@ -1152,7 +1298,9 @@ async function testProxy(base) {
 ### Recommended setup flow
 
 1. User enters address (`http://127.0.0.1:PORT`) and token. With
-   `--token-file` and a fixed `--port` this is needed only once.
+   `--token-file` and a fixed `--port` this is needed only once. The tool
+   rewrites `localhost` and `[::1]` to `127.0.0.1`
+   ([why](#always-use-http127001port)).
 2. Tool calls `/ping` to verify the connection.
 3. Tool calls `/version?challenge=<64 random hex digits>` and checks `proof`
    with the token (see [`/version`](#version-capabilities-and-proof-since-v140))
@@ -1180,11 +1328,12 @@ async function testProxy(base) {
 | **Credential isolation** | The browser's `Cookie`, `Authorization`, `Origin`, `Referer` and `Sec-Fetch-*` are never forwarded to the target (since v1.4.0 also in underscore spelling, e.g. `Sec_Fetch_Site`). Credentials reach a target only when a tool passes them explicitly in `X-Target-Authorization`, and only to the exact origin in `X-Target-Origin`, GET/HEAD only, over HTTPS — see [Target authentication](#target-authentication-since-v140). They are never logged |
 | **Local targets (opt-in)** | Off by default. `--allow-local` opens only the listed names and ranges; names reach loopback only; fixed blocks stay; requires `--origin`; no redirects from public into local targets — see [`--allow-local`](#--allow-local-local-and-staging-sites-since-v140) |
 | **Token file (opt-in)** | Off by default. `--token-file` keeps the token across restarts; absolute path, file `0600`, folder not writable by others — see [`--token-file`](#--token-file-keep-the-token-across-restarts-since-v140) |
-| **Configurable DNS** | Uses Cloudflare + Google DNS by default; custom servers or system DNS via `--dns` |
+| **Configurable DNS** | Uses Cloudflare by default, with Google as the fallback; custom servers or system DNS via `--dns` |
 | **TLS verification** | Every connection that carries HTTP data is verified. The only exception is the handshake-only [diagnostic probe](#tls-diagnostic-probe) (`diag=1` after a `tls_error`), which reads certificates and nothing else |
 | **Redirect control** | The HTTP client never follows a redirect by itself, and `Location` is never forwarded to the browser (it would carry the token to the target) — `/proxy` reports `X-Upstream-Location` instead. Redirects are followed only by the proxy's own code: `/proxy?follow=1` (max. 5, GET/HEAD) and `/page` (max. 20). Every hop must be http/https and passes the SSRF pre-check; the dialer enforces the rule again |
-| **Response cap** | Maximum response size is configurable (default: 50 MB), enforced on the decompressed stream too |
-| **Bounded work** | Every upstream request hangs off the client's request context; `/page` has an overall time budget |
+| **Response cap** | Maximum response size is configurable (default: 50 MB), enforced on the decompressed stream too. Response headers are limited to 256 KiB per response, whatever `--max-mb` says (since v1.5.0) |
+| **Bounded work** | Every upstream request hangs off the client's request context; `/page` has an overall time budget; a stalled upload ends with `--timeout`, and only the first 10 certificates of a served chain are examined (both since v1.5.0) |
+| **Clean log** | Text from a target cannot control your terminal: every non-printable character in the log is escaped (`\u009b`), since v1.5.0 |
 | **Hop-by-hop filter** | Proxy-internal, hop-by-hop and `Connection`-listed headers are stripped |
 | **Private Network Access** | Responds with `Access-Control-Allow-Private-Network: true` for Chrome PNA preflights |
 | **Metadata integrity** | Since v1.4.0 every `X-Upstream-*` header comes from the proxy; the same names sent by a target are dropped |
@@ -1212,18 +1361,54 @@ A hostname pre-check still runs first, purely so obvious cases fail fast with a
 clear message. It is deliberately fail-open on lookup errors; the dialer is what
 enforces the rule.
 
-Blocked ranges cover loopback, RFC 1918 private, CGNAT, link-local (including
-cloud metadata at `169.254.169.254`), multicast and reserved space, plus the
-IPv6 forms that embed an IPv4 address — IPv4-mapped (`::ffff:127.0.0.1`), NAT64
-(`64:ff9b::/96`) and 6to4 (`2002::/16`).
+**Blocked ranges:**
+
+- **IPv4:** loopback, RFC 1918 private, CGNAT, link-local (including cloud
+  metadata at `169.254.169.254`), documentation, benchmark, multicast and
+  reserved space. The same applies to the IPv4-mapped form (`::ffff:127.0.0.1`).
+- **IPv6:** loopback, unique local (`fc00::/7`), link-local (`fe80::/10`),
+  multicast, discard-only (`100::/64`) and documentation (`2001:db8::/32`); since
+  v1.5.0 also site-local (`fec0::/10`), `100:0:0:1::/64`, benchmarking
+  (`2001:2::/48`), documentation (`3fff::/20`) and segment routing (`5f00::/16`).
+- **IPv6 forms that embed an IPv4 address,** blocked as a whole: 6to4
+  (`2002::/16`); since v1.5.0 also Teredo (`2001::/32`), IPv4-compatible (`::/96`)
+  and local-use NAT64 (`64:ff9b:1::/48`).
+- **NAT64 / DNS64 (`64:ff9b::/96`)** is judged by the IPv4 address it embeds
+  (since v1.5.0; before, the range was blocked as a whole). In networks that
+  offer IPv6 only, a DNS64 resolver returns such an address for every IPv4-only
+  website, and those sites now work with `--dns system`. An address that embeds
+  a blocked IPv4 address stays blocked, and `--allow-local` cannot open it.
+
+**The machine's own addresses (since v1.5.0).** With native IPv6 a computer
+normally has a public address. The router's firewall hides local services on it
+from the internet, but it does not stand between them and the proxy: a website
+you analyse sees that address and could redirect the proxy to it. The proxy
+therefore refuses every address assigned to a network interface of the machine
+it runs on. It reads the interfaces for each check, because addresses change.
+
+This rule has limits:
+
+- **Only this machine is covered.** Other devices in your network — NAS,
+  printer, router, a colleague's computer — that have a *public* IPv6 address
+  are **not** blocked. The proxy cannot tell them from the rest of the internet.
+- **Under WSL, in Docker or in a virtual machine** the interfaces are those of
+  the virtual machine or container, not those of the Windows or host system.
+- If the interfaces cannot be read, one warning appears in the log and public
+  addresses stay reachable; the fixed ranges above always apply.
+- **On a web server:** if you run the proxy on the machine that hosts the site
+  you want to analyse, that site is now `blocked_target`. Add its name to
+  `--allow-local` (needs `--origin`). An IP address in the `url` cannot be opened
+  this way.
 
 With `--allow-local` (since v1.4.0) a second guard sits in front of the dialer.
 It sees the requested name **and** the address it resolves to, connects to the
 checked IP literal, and lets the `Control` hook re-check it. Only a request
-whose URL is itself on the list may reach a local address; the decision travels
-with the request's context, and because every request gets its own connection
-(`DisableKeepAlives`), a connection opened for one request is never reused by
-another. Without `--allow-local` the dialer works exactly as in v1.3.0.
+whose URL is itself on the list may reach a local address. The decision travels
+with the request's context. No connection is kept for a later request
+(`DisableKeepAlives`), and requests that may reach local targets use a
+connection pool of their own, so they never share an HTTP/2 connection with
+those that may not. Without `--allow-local` there is no second guard; the
+`Control` hook alone decides.
 
 ### TLS diagnostic probe
 
@@ -1242,6 +1427,9 @@ connection to read them:
 - **Same address, same guard:** it connects to the IP the failed request had
   already connected to — no second DNS lookup, so no rebinding window — and dials
   through the same `safeDialControl` hook, which re-checks that IP.
+- **Client certificates:** a server that asks for one over TLS 1.2 refuses the
+  handshake after its own certificate has arrived; the probe reports that
+  certificate (since v1.5.0, `ssl` was `null` before).
 - **No application data:** verification is skipped (`InsecureSkipVerify`) so the
   failing chain can be seen, but nothing is written or read after the handshake,
   and the connection is never handed to the HTTP transport. It accepts TLS 1.0
@@ -1291,15 +1479,15 @@ proxy sends on with `--allow-local`.
 
 ## Concurrency
 
-The proxy handles **multiple requests concurrently**. Go's `net/http` server spawns a goroutine per incoming connection. Each upstream request uses a fresh connection (`DisableKeepAlives`) so that `httptrace` captures accurate DNS, TCP, TLS timing and the resolved IP on every request. HTTP/2 is negotiated automatically via TLS ALPN when supported by the upstream server.
+The proxy handles **multiple requests concurrently**. Go's `net/http` server spawns a goroutine per incoming connection. Connections are not kept for later requests (`DisableKeepAlives`) so that `httptrace` captures accurate DNS, TCP, TLS timing and the resolved IP. HTTP/2 is negotiated automatically via TLS ALPN when supported by the upstream server; parallel requests to the same HTTP/2 host may then share a connection, and a phase a request did not go through is reported as `0`.
 
 ---
 
 ## Compression
 
-**`/proxy`:** Brotli, gzip, and deflate are supported **transparently**. The proxy forwards the browser's `Accept-Encoding` header to the upstream server and streams the compressed response bytes back. The browser handles decompression.
+**`/proxy`:** Brotli, gzip, and deflate are supported **transparently**. The proxy forwards the browser's `Accept-Encoding` header to the upstream server and passes the compressed response bytes on. The browser handles decompression.
 
-**`/inspect?body=1` and `/page`:** The proxy first sends a HEAD request with the browser's full `Accept-Encoding` to detect the server's preferred compression (e.g. `zstd`, `br`), then a GET with `Accept-Encoding: gzip, deflate` to obtain a body that can be decompressed with Go's stdlib. The body is decompressed before embedding it in the JSON response. The `Content-Encoding` header in the `headers` map reflects the server's true preferred encoding from the HEAD probe, so consumers accurately detect compression support. The HEAD is untraced: reported timing and IP belong to the GET.
+**`/inspect?body=1` and `/page`:** The proxy first sends a HEAD request with the browser's full `Accept-Encoding` to detect the server's preferred compression (e.g. `zstd`, `br`) — on `/page` this is the last request of the redirect trace, on `/inspect` a separate one —, then a GET with `Accept-Encoding: gzip, deflate` to obtain a body that can be decompressed with Go's stdlib. The body is decompressed before embedding it in the JSON response. The `Content-Encoding` header in the `headers` map reflects the server's true preferred encoding from the HEAD probe, so consumers accurately detect compression support. The reported top-level timing and IP belong to the GET.
 
 **Undecodable bodies:** the `Content-Encoding` value falls into one of three classes (tokens are case-insensitive, `identity` is ignored):
 
@@ -1318,7 +1506,13 @@ both forms decode correctly.
 
 **Decompression limits:** the size cap from `--max-mb` is applied to the
 decompressed stream as well as the raw one, so a small compressed body cannot
-expand into gigabytes of memory.
+expand without limit. The cap is not the memory a request needs: `/page` and
+`/inspect?body=1` hold the text several times (raw, decoded, as a string and in
+the JSON), and parallel requests add up. With `--max-mb 0` there is no cap.
+
+**Characters:** `html` and `body` are JSON strings, so they are always UTF-8. A
+page in another charset is not converted; `invalidUtf8: true` marks it (since
+v1.5.0).
 
 ---
 
@@ -1373,14 +1567,14 @@ Requires [Go 1.27+](https://go.dev/dl/). If Go is not yet installed:
 
 ```bash
 # Linux (amd64)
-wget https://go.dev/dl/go1.27.5.linux-amd64.tar.gz
+curl -LO https://go.dev/dl/go1.27.5.linux-amd64.tar.gz
 sudo tar -C /usr/local -xzf go1.27.5.linux-amd64.tar.gz
 rm go1.27.5.linux-amd64.tar.gz
 echo 'export PATH=$PATH:/usr/local/go/bin' >> ~/.bashrc  # or ~/.zshrc
 source ~/.bashrc
 
 # macOS (Apple Silicon)
-wget https://go.dev/dl/go1.27.5.darwin-arm64.tar.gz
+curl -LO https://go.dev/dl/go1.27.5.darwin-arm64.tar.gz
 sudo tar -C /usr/local -xzf go1.27.5.darwin-arm64.tar.gz
 rm go1.27.5.darwin-arm64.tar.gz
 echo 'export PATH=$PATH:/usr/local/go/bin' >> ~/.zshrc
@@ -1410,8 +1604,8 @@ GOOS=linux   GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-s -w" -trimpath -o l
 Push the GitHub Actions workflow (`.github/workflows/build.yml`) and create a tag to trigger a release:
 
 ```bash
-git tag v1.4.0
-git push origin v1.4.0
+git tag v1.5.0
+git push origin v1.5.0
 ```
 
 This cross-compiles binaries for all platforms, writes `SHA256SUMS` for the nine
@@ -1419,6 +1613,11 @@ binaries (and checks it), and creates a **draft** GitHub Release with all of
 them (since v1.4.0). Hand-written notes in `.github/release-notes/<tag>.md` are
 used as the release text when present, followed by GitHub's generated list of
 changes. Download and test the binaries from the draft, then publish it.
+
+Every action in the workflow is pinned to a full commit SHA (a test enforces
+this); Dependabot proposes updates once a month as pull requests. The Go version
+of a release is at least the one in the `go` line of `go.mod`, so raise that
+line for a Go security release.
 
 ---
 
@@ -1469,8 +1668,8 @@ Since v1.4.0:
   patterns of the seven JPKCom tools, every error path, preflights, `main()`
   with and without flags — against `httptest` targets; every response (status,
   headers, body) is compared with a file under `testdata/golden/`. The files
-  were recorded with v1.3.0; only the differences listed in the v1.4.0 changelog
-  may appear. Run `go test -run TestCompat_Golden -update` **only on purpose**,
+  were recorded with v1.3.0; only the differences listed in the v1.4.0 and
+  v1.5.0 changelogs may appear. Run `go test -run TestCompat_Golden -update` **only on purpose**,
   and review the diff of `testdata/golden/` line by line before committing it.
 - **Target authentication** (`target_auth_test.go`): header form, origin
   binding, redirect stops, method and `_method` guards on every hop, https
@@ -1484,7 +1683,23 @@ Since v1.4.0:
   (create and reuse, content, permissions, symbolic links, concurrent starts,
   banner).
 
-None of the tests needs network access.
+Since v1.5.0:
+
+- **HTTP** (`http_v150_test.go`): fragments and spaces in URLs, transfers that
+  break off, plain chunked bodies, `bodyError` and `invalidUtf8`, unusable
+  `Location` and status values, hanging HEAD, the number of requests `/page`
+  sends, HEAD/204/304, POST length and stalled uploads, `no-store`.
+- **Network and start-up** (`net_v150_test.go`): the IPv6 ranges, NAT64, the
+  machine's own addresses (with injected interface addresses), the header limit
+  over HTTP/1.1 and HTTP/2, DNS failover against local stub servers, `--dns`,
+  `--origin` and `--timeout` checks, the log filter, the loopback-only listener,
+  client disconnects, and Ctrl+C with the real program.
+- **TLS** (`tls_v150_test.go`): long chains, signature states, the explaining
+  `issues`, weak signatures, client certificates, aborted handshakes, and IP and
+  timing with parallel dials and shared HTTP/2 connections.
+
+None of the tests needs network access. CI runs them on Linux only; the
+binaries for the other systems are cross-compiled there, not tested.
 
 CI runs `gofmt`, `go vet`, `staticcheck`, `govulncheck` and `go test -race` on
 every push and pull request — not only before a release build (see
@@ -1531,6 +1746,185 @@ x/tools v0.51.0 or newer, a plain `go install` works again.
 ---
 
 ## Changelog
+
+### v1.5.0
+
+Fixes from a complete audit of v1.4.1: pages that failed or came back wrong,
+broken transfers that looked complete, DNS failover, a more precise certificate
+report, and a tighter SSRF guard. Same toolchain as v1.4.1 (Go 1.27.5); no new
+dependencies, no new flags, no new endpoints or parameters.
+
+**Upgrade:** replace the binary; every tool works without a change, and no
+frontend release is needed. Two kinds of command line that used to start are an
+error now: `--timeout` above 86400 and a `--dns` entry that can never work. If
+the banner shows a new `WARNING` line, it names a mistake that was silent before.
+(One text is imprecise until the SEO tool reads `bodyError`: for a page whose
+transfer broke off it says "larger than", because it only knows `truncated`.
+Analysing a page that exceeds `--timeout` also takes up to twice as long there.)
+
+**Pages that failed or came back wrong**
+
+- A URL with a fragment (`…/doc#section`) requested `/doc%23section` and usually
+  got a 404. The fragment is dropped now. A space in the query is sent as `%20`
+  instead of breaking the request line. See
+  [The `url` parameter](#the-url-parameter).
+- A redirect with an unusable `Location` (`/100%-sale`) was a 502. The 3xx itself
+  is reported now.
+- `/inspect?body=1` used up its whole timeout on servers that never answer HEAD.
+- Sites that only have IPv4 were blocked in IPv6-only networks with DNS64.
+- POST bodies reach the target with their `Content-Length` instead of chunked,
+  which some servers refuse.
+- An invalid upstream status (below 200) made `/proxy` drop the connection; it
+  is a normal error now.
+
+**Broken transfers no longer look complete**
+
+- `/proxy` answers a transfer that breaks off or times out with a JSON error
+  when the target sent no `Content-Length`. It has to buffer such a body for
+  that. See
+  [Bodies on `/proxy`](#bodies-on-proxy-buffering-size-and-memory).
+- `/page` and `/inspect?body=1` keep the part received and report why the rest
+  is missing in the new field `bodyError`.
+- `X-Upstream-Truncated` marks **every** body cut at `--max-mb`. This removes the
+  first known limitation of v1.3.0.
+- The new field `invalidUtf8` marks pages in another charset, whose special
+  characters are lost in the JSON.
+
+**DNS, start and stop**
+
+- **Real DNS failover:** a dead server in `--dns` (or a blocked 1.1.1.1) costs
+  about 2 seconds once, not a delay or a 504 on nearly every request. See
+  [Custom DNS servers](#custom-dns-servers).
+- `--dns` is checked at start-up, and `[IPv6]` without a port works.
+- `WARNING` lines in the banner for an empty `--origin`, for `--origin` values no
+  browser can send, and for a `--dns` name without a dot. Each rejected origin
+  is logged once in the terminal.
+- Ctrl+C cancels running requests and ends the proxy within about 3 seconds
+  (it could take 10); a second Ctrl+C ends it at once.
+
+**Certificates and connections**
+
+- A server that drops the connection during the TLS handshake is a `tls_error`,
+  so `diag=1` examines it.
+- With `diag=1` the report explains contradictions: a host name "covered" by the
+  CN that browsers ignore, and a missing trust behind an expired certificate.
+  Weak SHA-1/MD5 signatures are named as such. `ssl` is also filled for servers
+  that ask for a client certificate over TLS 1.2.
+- `signatureValid` was `false` for some correct signatures (a certificate that
+  carries its CA's name) and for algorithms Go cannot check (now `null`). More
+  attribute names appear in `subjectDN` / `issuerDN` (UID, title, …) instead of
+  OIDs, and ML-DSA keys are named.
+- `ip` and the timings always describe the connection really used, also when
+  parallel requests share an HTTP/2 connection.
+
+**Security**
+
+- The proxy refuses the public addresses of the machine it runs on, so a website
+  cannot redirect it to a local service there. Other devices with a public IPv6
+  address are **not** covered. See [SSRF protection](#ssrf-protection).
+- More special-purpose IPv6 ranges are blocked: `fec0::/10`, `64:ff9b:1::/48`,
+  Teredo `2001::/32`, `::/96`, `100:0:0:1::/64`, `2001:2::/48`, `3fff::/20`,
+  `5f00::/16`.
+- Response headers are limited to 256 KiB per response. `--max-mb` never
+  covered them, and Go's own limit is 10 MB for each response.
+- Only the first 10 certificates of a served chain are examined; a hostile chain
+  could cost a lot of CPU time.
+- Text from a target can no longer send control characters to your terminal
+  through the log.
+- Documentation: what [`SHA256SUMS`](#verify-the-download-sha256sums) does and
+  does not prove, and why a tool must
+  [always use `http://127.0.0.1:PORT`](#always-use-http127001port).
+
+**Behaviour changes** — the complete list of intended differences to v1.4.1.
+Error codes, `reason` values and `capabilities` are the same; no JSON key was
+renamed, removed or retyped.
+
+1. `/page` and `/inspect?body=1` have two new optional fields, `bodyError` and
+   `invalidUtf8`. `truncated` is also `true` when the transfer broke off;
+   `/page` then reports the bytes received as `transferSize`.
+2. `/proxy` without an upstream `Content-Length`: a transfer that breaks off is
+   a JSON 502 and an expired `--timeout` a JSON 504, where the caller used to get
+   200 with a part of the body. Nothing is delivered before the body is
+   complete, so an endless stream always ends as 504.
+3. `X-Upstream-Truncated: 1` also appears on uncompressed bodies without
+   `Content-Length`. HEAD, 204 and 304 never have it, and have
+   `X-Upstream-Content-Length` only if the target sent a `Content-Length` (it
+   used to be `0` for compressed responses). A HEAD for a file above `--max-mb`
+   keeps its `Content-Length`.
+4. `url`, `finalUrl`, `location`, `X-Upstream-Location` and
+   `X-Upstream-Final-URL` show a space in the query as `%20`. `url`, `finalUrl`
+   and `X-Upstream-Final-URL` no longer contain the fragment of the start URL.
+5. An unusable `Location`: `/proxy` returns the 3xx without
+   `X-Upstream-Location`, `/inspect` returns status and headers without
+   `location`, and `/page` lists the 3xx followed by a `bad_request` hop. Before:
+   502 `upstream_error`.
+6. An upstream status below 200 is an `upstream_error`.
+7. `/page` sends one HEAD less to the final URL, and lists a 3xx without
+   `Location` once instead of twice. If the server refuses HEAD,
+   `contentEncoding` comes from the repeated GET.
+8. POST: the target receives `Content-Length`; a client that stops sending its
+   body gets a 504 about one second after `--timeout` (before: no end).
+9. `blocked_target` for the addresses listed under Security, also when a name
+   resolves to one. A `64:ff9b::/96` address that embeds a public IPv4 address is
+   reachable.
+10. Response headers above 256 KiB are an `upstream_error`.
+11. A connection the target drops during the TLS handshake is `tls_error` /
+    `TLS/SSL error` (before: `upstream_error` or `connection_error`). A
+    connection reset after it was made keeps `connection_error` but has `type`
+    `Connection interrupted` and its own `message`.
+12. A SHA-1 or MD5 signature Go refuses, made by a trusted CA: `type` and `errorType` `TLS/SSL error`,
+    `ssl.error` `CA signature digest algorithm too weak`, and its own `message`
+    (before: untrusted root or incomplete chain). Not on Windows and macOS, whose
+    system verifiers do not report the reason.
+13. `ssl`: up to three new `issues` messages, `signatureValid` `true` or `null`
+    where it was wrongly `false`, `Unknown` instead of `0` for an unsupported
+    signature algorithm, names instead of OIDs, and ML-DSA key names. For a
+    served chain of more than 10 certificates the verdict can read `Incomplete
+    chain or unknown issuer` instead of `Untrusted root certificate in the
+    chain`.
+14. `timing` / `X-Upstream-Timing` report `0` for a phase the request did not go
+    through; `ip` is no longer empty for requests that share a connection.
+15. JSON responses contain `<`, `>` and `&` as they are instead of `\u003c`,
+    `\u003e` and `\u0026`. `JSON.parse` returns the same data; the response is
+    smaller and needs less memory.
+16. `/inspect` and `/page` send `Cache-Control: no-store` when the `url` contains
+    userinfo.
+17. Start and terminal: the checks, warnings, log lines and the faster shutdown
+    described above. `--help` is unchanged.
+
+**Known limitations**
+
+- `/proxy` does not pass on live streams (server-sent events).
+- `/proxy` sends its headers only after the complete body when the target gives
+  no `Content-Length`. A caller that needs only the headers waits for it too, up
+  to `--timeout`.
+- A transfer with a `Content-Length` that breaks off is a network error in the
+  browser, not a JSON error: its headers have already been sent.
+- Pages in another charset than UTF-8 are marked, not converted.
+- The own-address rule covers the machine the proxy runs on and nothing else;
+  under WSL and Docker that is the virtual machine or container.
+- The limits of the TLS diagnostic probe and the need for punycode host names
+  (see v1.3.0) still apply.
+
+**Tests**
+
+- New: `http_v150_test.go`, `net_v150_test.go` and `tls_v150_test.go`, see
+  [Testing](#testing). They also cover properties that had no test before:
+  listening on loopback only, ending the upstream request when the client
+  disconnects, `--timeout`, `--dns` and Ctrl+C.
+- Seven golden files changed on purpose (points 3, 8 and 16).
+
+**Build & CI**
+
+- No toolchain change: `go 1.27.5` in `go.mod`, CI pin `go-version: "1.27"`.
+  *Correction:* earlier entries say this pin resolves to the newest patch
+  "automatically". It can be any 1.27.x the CI runner already has; what
+  guarantees 1.27.5 or newer is the `go` line in `go.mod`.
+- All GitHub Actions are pinned to full commit SHAs, and Dependabot proposes
+  updates monthly.
+- `gofmt`, `go vet`, `staticcheck`, `govulncheck`, `go test -race` and
+  cross-compilation for all release targets pass. The tests ran on Linux; the
+  Windows, macOS and BSD binaries were only compiled and checked with `go vet`.
 
 ### v1.4.1
 
@@ -1796,8 +2190,8 @@ some values and statuses change:
 
 **Known limitations**
 
-- `X-Upstream-Truncated` is not set for a chunked `/proxy` body **without**
-  `Content-Encoding`: that body is streamed, so the headers are already sent
+- *(Fixed in v1.5.0.)* `X-Upstream-Truncated` is not set for a chunked `/proxy`
+  body **without** `Content-Encoding`: that body is streamed, so the headers are already sent
   when the cap cuts it. A body with `Content-Length`, and a compressed chunked
   body (buffered before the headers go out), are flagged.
 - The diagnostic probe cannot describe servers Go refuses to handshake with even
