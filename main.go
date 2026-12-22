@@ -46,6 +46,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -144,6 +145,11 @@ type config struct {
 	// them with one answer. Test-only: main never sets it, and nil means
 	// cfg.resolver.
 	lookupIP func(ctx context.Context, host string) ([]net.IPAddr, error)
+
+	// interfaceAddrs replaces net.InterfaceAddrs as the source of the
+	// machine's own addresses (isOwnAddress). Test-only: main never sets it,
+	// and nil means net.InterfaceAddrs.
+	interfaceAddrs func() ([]net.Addr, error)
 }
 
 // dialControlOrDefault returns the configured dial Control hook, falling back
@@ -151,6 +157,11 @@ type config struct {
 func (c *config) dialControlOrDefault() func(network, address string, c syscall.RawConn) error {
 	if c.dialControl != nil {
 		return c.dialControl
+	}
+	if c.interfaceAddrs != nil {
+		return func(_, address string, _ syscall.RawConn) error {
+			return checkDialAddress(address, c.interfaceAddrs)
+		}
 	}
 	return safeDialControl
 }
@@ -396,6 +407,26 @@ func loadOrCreateToken(path string) (token string, created bool, err error) {
 	return token, true, nil
 }
 
+// underWindowsFolder reports whether path lies below one of the folders bases,
+// by the rules of Windows paths: "\" separates, case does not matter. Both must
+// be cleaned already (filepath.Clean on Windows); empty bases are skipped. It
+// is the logic behind tokenPathWarning on Windows, kept here so that it is
+// tested on every platform.
+func underWindowsFolder(path string, bases ...string) bool {
+	for _, base := range bases {
+		if base == "" {
+			continue
+		}
+		if !strings.HasSuffix(base, `\`) {
+			base += `\`
+		}
+		if len(path) > len(base) && strings.EqualFold(path[:len(base)], base) {
+			return true
+		}
+	}
+	return false
+}
+
 // readTokenFile opens path with the platform checks (openTokenFile,
 // checkTokenFileInfo) and returns the token it holds. A missing file comes
 // back as an error matching fs.ErrNotExist.
@@ -489,6 +520,48 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 // -----------------------------------------------------------------------
+// Log output
+// -----------------------------------------------------------------------
+
+// logSanitizer is the output of the standard logger (main sets it). It
+// replaces every character that is not printable by its Go escape, so text a
+// target controls cannot drive the terminal the proxy runs in or hide part of
+// a line. Error texts carry such text unquoted: a host name from a redirect
+// may contain C1 controls (U+009B starts a terminal sequence just like ESC [)
+// and bidi overrides, and net.DNSError prints it as it is.
+//
+// The logger writes one complete entry per call; only its final newline stays.
+type logSanitizer struct {
+	w io.Writer
+}
+
+func (l logSanitizer) Write(p []byte) (int, error) {
+	line, newline := bytes.CutSuffix(p, []byte("\n"))
+	out := make([]byte, 0, len(p)+16)
+	for len(line) > 0 {
+		r, size := utf8.DecodeRune(line)
+		switch {
+		case r == utf8.RuneError && size == 1:
+			// Not UTF-8: a raw 0x9b is a control character, too.
+			out = fmt.Appendf(out, `\x%02x`, line[0])
+		case strconv.IsPrint(r):
+			out = append(out, line[:size]...)
+		default:
+			q := strconv.QuoteRune(r)
+			out = append(out, q[1:len(q)-1]...)
+		}
+		line = line[size:]
+	}
+	if newline {
+		out = append(out, '\n')
+	}
+	if _, err := l.w.Write(out); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// -----------------------------------------------------------------------
 // Shared handler preamble
 // -----------------------------------------------------------------------
 
@@ -539,6 +612,7 @@ func authorizeRequest(w http.ResponseWriter, r *http.Request, cfg *config, endpo
 	if !isOriginAllowed(r.Header.Get("Origin"), cfg.allowedOrigins) {
 		// Deliberately plain text and without CORS headers: this response is
 		// not meant to be readable by the origin that was just rejected.
+		rejectedOrigins.note(r.Header.Get("Origin"))
 		http.Error(w, "forbidden: origin not allowed", http.StatusForbidden)
 		return nil, false
 	}
@@ -3751,6 +3825,11 @@ func writeCORSHeaders(w http.ResponseWriter, r *http.Request, cfg *config) {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 	} else if len(cfg.allowedOrigins) == 0 {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
+	} else if origin != "" {
+		// A browser stops here: /ping stays unreadable, and after a preflight
+		// the request itself is never sent. So this is where a mistyped
+		// --origin shows up, not in authorizeRequest.
+		rejectedOrigins.note(origin)
 	}
 
 	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
@@ -3787,6 +3866,55 @@ func isOriginAllowed(origin string, allowed []string) bool {
 	return false
 }
 
+// maxRejectedOrigins and maxLoggedOrigin bound what rejectedOrigins keeps and
+// prints: a page can send as many requests as it likes.
+const (
+	maxRejectedOrigins = 20
+	maxLoggedOrigin    = 200 // bytes
+)
+
+// originLog writes one log line per rejected origin, so a user who mistyped
+// --origin sees why the tool cannot reach the proxy. A page that repeats its
+// requests adds nothing, and after maxRejectedOrigins different origins the
+// log says so once and stays quiet.
+type originLog struct {
+	mu   sync.Mutex
+	seen map[string]struct{}
+}
+
+// rejectedOrigins is the log for this process.
+var rejectedOrigins originLog
+
+// note logs a rejected origin unless it was logged before.
+func (l *originLog) note(origin string) {
+	shown := origin
+	if len(shown) > maxLoggedOrigin {
+		shown = shown[:maxLoggedOrigin]
+	}
+	l.mu.Lock()
+	_, known := l.seen[shown]
+	n := len(l.seen)
+	if !known && n <= maxRejectedOrigins {
+		if l.seen == nil {
+			l.seen = make(map[string]struct{})
+		}
+		l.seen[shown] = struct{}{}
+	}
+	l.mu.Unlock()
+
+	switch {
+	case known || n > maxRejectedOrigins:
+	case n == maxRejectedOrigins:
+		log.Print("rejected more origins; further ones are not logged")
+	case origin == "":
+		log.Print("rejected request without an Origin header: --origin allows listed websites only (logged once)")
+	case len(shown) < len(origin):
+		log.Printf("rejected origin %q… (shortened): not listed in --origin (logged once per origin)", shown)
+	default:
+		log.Printf("rejected origin %q: not listed in --origin (logged once per origin)", shown)
+	}
+}
+
 // -----------------------------------------------------------------------
 // SSRF protection
 // -----------------------------------------------------------------------
@@ -3802,9 +3930,13 @@ var errBlockedTarget = errors.New("target address is blocked")
 //
 //   - Reserved and special-purpose IPv4 space (0/8, 192.0.0.0/24, 198.18/15,
 //     multicast, 240/4) which can route to unexpected local destinations.
-//   - NAT64 (64:ff9b::/96) and 6to4 (2002::/16), which embed an IPv4 address
-//     inside an IPv6 one. On a NAT64 network, 64:ff9b::7f00:1 reaches
-//     127.0.0.1 — the v4 check never sees it.
+//   - IPv6 forms that embed an IPv4 address the v4 check never sees: NAT64
+//     (64:ff9b::/96 and the local-use 64:ff9b:1::/48), 6to4 (2002::/16),
+//     Teredo (2001::/32) and IPv4-compatible (::/96). On a NAT64 network,
+//     64:ff9b::7f00:1 reaches 127.0.0.1. All of them are blocked as a whole,
+//     except 64:ff9b::/96: isBlockedIP judges its embedded address instead,
+//     because DNS64 resolvers synthesise it for every IPv4-only site. (It
+//     stays in the list for checkAllowRange: no --allow-local entry opens it.)
 //   - IPv4-mapped IPv6 (::ffff:127.0.0.1) is handled by net.IPNet.Contains,
 //     which normalises such addresses to their 4-byte form before matching.
 var privateRangeCIDRs = func() []*net.IPNet {
@@ -3825,15 +3957,22 @@ var privateRangeCIDRs = func() []*net.IPNet {
 		"224.0.0.0/4", // multicast
 		"240.0.0.0/4", // reserved, includes 255.255.255.255
 		// IPv6
-		"::/128",        // unspecified
-		"::1/128",       // loopback
-		"64:ff9b::/96",  // RFC 6052 NAT64 — embeds IPv4
-		"100::/64",      // RFC 6666 discard-only
-		"2001:db8::/32", // documentation
-		"2002::/16",     // RFC 3056 6to4 — embeds IPv4
-		"fc00::/7",      // unique local
-		"fe80::/10",     // link-local
-		"ff00::/8",      // multicast
+		"::/96",          // unspecified, and RFC 4291 IPv4-compatible — embeds IPv4
+		"::1/128",        // loopback
+		"64:ff9b::/96",   // RFC 6052 NAT64 — embeds IPv4, see isBlockedIP
+		"64:ff9b:1::/48", // RFC 8215 local-use NAT64 — may embed private IPv4
+		"100::/64",       // RFC 6666 discard-only
+		"100:0:0:1::/64", // RFC 9780 dummy prefix
+		"2001::/32",      // RFC 4380 Teredo — embeds IPv4
+		"2001:2::/48",    // RFC 5180 benchmarking
+		"2001:db8::/32",  // documentation
+		"2002::/16",      // RFC 3056 6to4 — embeds IPv4
+		"3fff::/20",      // RFC 9637 documentation
+		"5f00::/16",      // RFC 9602 segment routing SIDs
+		"fc00::/7",       // unique local
+		"fe80::/10",      // link-local
+		"fec0::/10",      // RFC 3879 site-local (deprecated, still used by QEMU)
+		"ff00::/8",       // multicast
 	}
 	nets := make([]*net.IPNet, 0, len(cidrs))
 	for _, cidr := range cidrs {
@@ -3846,11 +3985,28 @@ var privateRangeCIDRs = func() []*net.IPNet {
 	return nets
 }()
 
+// nat64Prefix is the well-known NAT64 prefix (RFC 6052). Its last four bytes
+// are the IPv4 address the translator connects to.
+var nat64Prefix = mustParseCIDRs("64:ff9b::/96")[0]
+
+// nat64Embedded returns the IPv4 address inside a 64:ff9b::/96 address, nil
+// for any other address.
+func nat64Embedded(ip net.IP) net.IP {
+	if len(ip) != net.IPv6len || !nat64Prefix.Contains(ip) {
+		return nil
+	}
+	return net.IPv4(ip[12], ip[13], ip[14], ip[15])
+}
+
 // isBlockedIP reports whether the given IP falls in a range the proxy must
-// never connect to.
+// never connect to. A 64:ff9b::/96 address is judged by the IPv4 address it
+// embeds. The machine's own addresses are a separate question (isOwnAddress).
 func isBlockedIP(ip net.IP) bool {
 	if ip == nil {
 		return true
+	}
+	if v4 := nat64Embedded(ip); v4 != nil {
+		ip = v4
 	}
 	for _, network := range privateRangeCIDRs {
 		if network.Contains(ip) {
@@ -3858,6 +4014,56 @@ func isBlockedIP(ip net.IP) bool {
 		}
 	}
 	return false
+}
+
+// ownAddrsErrOnce limits the "cannot read the interfaces" log line to one.
+var ownAddrsErrOnce sync.Once
+
+// isOwnAddress reports whether ip is assigned to one of this machine's
+// interfaces — directly, or embedded in a 64:ff9b::/96 address. The fixed
+// ranges cannot know those: with native IPv6 the machine normally has a public
+// address, and its router's firewall, which hides local services from the
+// internet, does not stand between the proxy and them. A page analysed over
+// IPv6 sees that address and could redirect the proxy to it.
+//
+// source is net.InterfaceAddrs outside tests. It is read on every call because
+// addresses change while the proxy runs. If it fails, nothing counts as own:
+// the fixed ranges still apply, and the proxy stays usable.
+//
+// Neighbours in the same network are not covered, only this machine.
+func isOwnAddress(ip net.IP, source func() ([]net.Addr, error)) bool {
+	if v4 := nat64Embedded(ip); v4 != nil {
+		ip = v4
+	}
+	addrs, err := source()
+	if err != nil {
+		ownAddrsErrOnce.Do(func() {
+			log.Printf("warn: cannot read this machine's addresses, its public ones are not blocked: %v", err)
+		})
+		return false
+	}
+	for _, a := range addrs {
+		var own net.IP
+		switch a := a.(type) {
+		case *net.IPNet:
+			own = a.IP
+		case *net.IPAddr:
+			own = a.IP
+		}
+		if own.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// isOwnAddress is the package function with the configured address source.
+func (c *config) isOwnAddress(ip net.IP) bool {
+	source := c.interfaceAddrs
+	if source == nil {
+		source = net.InterfaceAddrs
+	}
+	return isOwnAddress(ip, source)
 }
 
 // safeDialControl is a net.Dialer.Control hook and the authoritative SSRF
@@ -3878,6 +4084,12 @@ func isBlockedIP(ip net.IP) bool {
 // blockedError says "private" or "always_blocked"; localGuard refines that
 // (refineBlocked) where it knows more.
 func safeDialControl(_, address string, _ syscall.RawConn) error {
+	return checkDialAddress(address, net.InterfaceAddrs)
+}
+
+// checkDialAddress is safeDialControl with the source of the machine's own
+// addresses as a parameter (config.interfaceAddrs in tests).
+func checkDialAddress(address string, interfaceAddrs func() ([]net.Addr, error)) error {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
 		host = address
@@ -3894,6 +4106,13 @@ func safeDialControl(_, address string, _ syscall.RawConn) error {
 			reason = reasonAlwaysBlocked
 		}
 		return &blockedError{ip: ip, addr: address, detail: ip.String(), reason: reason}
+	}
+	if isOwnAddress(ip, interfaceAddrs) {
+		reason := reasonPrivate
+		if nat64Embedded(ip) != nil {
+			reason = reasonAlwaysBlocked
+		}
+		return &blockedError{ip: ip, addr: address, detail: ip.String() + " (this machine's own address)", reason: reason}
 	}
 	return nil
 }
@@ -3942,6 +4161,8 @@ func isPrivateHost(ctx context.Context, hostname string, resolver *net.Resolver)
 //   - An IP/CIDR entry allows URLs with an IP literal in that range, and opens
 //     that range to the name entries.
 //   - Without a port an entry covers 80 and 443 only.
+//   - A public address of this machine itself counts like loopback for a name
+//     entry; no IP/CIDR entry can name it.
 //   - Some addresses are never reachable, whatever the list says
 //     (isAlwaysBlockedIP, and loopback on the proxy's own port).
 //   - Only a request whose start URL is on the list may reach a local target;
@@ -4034,8 +4255,10 @@ func inAnyNet(nets []*net.IPNet, ip net.IP) bool {
 
 // isAlwaysBlockedIP reports an address no --allow-local entry can open: a
 // blocked range outside the allowable classes (link-local with the cloud
-// metadata address 169.254.169.254, 0/8, multicast, documentation, NAT64 and
-// 6to4, …) or one of metadataAddrs. nil counts as blocked.
+// metadata address 169.254.169.254, 0/8, multicast, documentation, 6to4, …) or
+// one of metadataAddrs. nil counts as blocked. A NAT64 address is never in an
+// allowable class, so one that embeds a blocked IPv4 address always counts,
+// also when an entry would open that IPv4 address itself.
 func isAlwaysBlockedIP(ip net.IP) bool {
 	if ip == nil {
 		return true
@@ -4326,7 +4549,7 @@ func checkAllowRange(n *net.IPNet) error {
 	if overlaps {
 		return errors.New("mixes address classes; use ranges that lie wholly inside 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, [::1] or [fc00::/7]")
 	}
-	return errors.New("is a public range; public addresses are allowed anyway and need no entry")
+	return errors.New("is a public range; public addresses are allowed anyway and need no entry (this machine's own ones are reachable only through a name entry)")
 }
 
 // lastIP returns the last address of n.
@@ -4501,9 +4724,9 @@ func (c *config) isOwnPort(ip net.IP, port string) bool {
 type verdict int
 
 const (
-	verdictPublic         verdict = iota // not a private address: the normal path
+	verdictPublic         verdict = iota // neither private nor this machine's own: the normal path
 	verdictAllowed                       // a local address the list opens for this host:port
-	verdictNotAllowlisted                // a private address the list does not open
+	verdictNotAllowlisted                // a private or own address the list does not open
 	verdictAlwaysBlocked                 // never reachable
 )
 
@@ -4511,7 +4734,19 @@ const (
 // is the requested name or IP literal, ip the address that would be dialled.
 func (c *config) localVerdict(host, port string, ip net.IP) verdict {
 	if !isBlockedIP(ip) {
-		return verdictPublic
+		if !c.isOwnAddress(ip) {
+			return verdictPublic
+		}
+		// A public address of this machine. A listed name may reach this
+		// machine through loopback already, so it may through this address
+		// too; nothing else opens it, and no entry can name it as a literal.
+		switch {
+		case net.ParseIP(host) != nil || nat64Embedded(ip) != nil:
+			return verdictAlwaysBlocked
+		case c.nameEntryAllows(normHost(host), port):
+			return verdictAllowed
+		}
+		return verdictNotAllowlisted
 	}
 	if isAlwaysBlockedIP(ip) || c.isOwnPort(ip, port) {
 		return verdictAlwaysBlocked
@@ -4988,6 +5223,16 @@ func (t *localSplitTransport) CloseIdleConnections() {
 	t.public.CloseIdleConnections()
 }
 
+// maxResponseHeaderBytes caps the header block of one upstream response, for
+// HTTP/1.1 and HTTP/2 alike; a larger one fails the request (upstream_error).
+// --max-mb covers bodies only, and Go's default of 10 MB per response would
+// let a hostile target fill memory: /inspect and /page copy every header into
+// JSON, where one byte can take six, and /page does so for up to 21 hops.
+// With 256 KiB — also Chrome's limit, so no working site exceeds it — a whole
+// /page chain keeps at most about 6 MB of headers (36 MB of JSON), less than
+// one body at the default --max-mb.
+const maxResponseHeaderBytes = 256 << 10
+
 // newUpstreamTransport builds one upstream transport (see newUpstreamClient).
 func newUpstreamTransport(cfg *config) *http.Transport {
 	dialer := &net.Dialer{
@@ -4999,12 +5244,13 @@ func newUpstreamTransport(cfg *config) *http.Transport {
 	transport := &http.Transport{
 		// localGuard enforces --allow-local and, without it, is the plain
 		// dialer.DialContext (see its documentation).
-		DialContext:           localGuard(cfg, dialer),
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: cfg.requestTimeout,
-		MaxIdleConns:          50,
-		IdleConnTimeout:       60 * time.Second,
-		ForceAttemptHTTP2:     true,
+		DialContext:            localGuard(cfg, dialer),
+		TLSHandshakeTimeout:    10 * time.Second,
+		ResponseHeaderTimeout:  cfg.requestTimeout,
+		MaxResponseHeaderBytes: maxResponseHeaderBytes,
+		MaxIdleConns:           50,
+		IdleConnTimeout:        60 * time.Second,
+		ForceAttemptHTTP2:      true,
 		// Fresh connection per request — accurate httptrace timing and IP.
 		// Security: whether a connection may reach an --allow-local target
 		// depends on the request that dialled it (localStartFrom); a pooled
@@ -5231,10 +5477,13 @@ func (f *optionalFlag) Set(v string) error {
 
 // startFlags are the raw command-line values validateFlags checks.
 type startFlags struct {
-	port         int
-	timeoutSec   int
-	maxMB        int64
-	rawOrigins   string
+	port       int
+	timeoutSec int
+	maxMB      int64
+	rawOrigins string
+	// originSet tells "--origin not given" from "given, but empty" (a banner
+	// warning; every origin is allowed either way).
+	originSet    bool
 	allowAnyHost bool
 	// allowLocal holds every --allow-local value; allowLocalSet tells "not
 	// given" (off) from "given, but empty" (a start-up error).
@@ -5264,15 +5513,20 @@ type startConfig struct {
 // single upstream request would fail instantly. Every error is fatal; main
 // prints it with a "fatal: " prefix.
 //
-// Without --allow-local and --token-file the checks are exactly those of
-// v1.3.0, plus a banner warning for positional arguments (which v1.3.0
-// ignored silently).
+// Without --allow-local and --token-file the checks are those of v1.3.0 plus
+// the upper bound of --timeout, and banner warnings for what v1.3.0 accepted
+// silently: positional arguments, an empty --origin and an --origin value no
+// browser can send.
 func validateFlags(f startFlags) (*startConfig, error) {
 	if f.port < 0 || f.port > 65535 {
 		return nil, fmt.Errorf("--port must be between 0 and 65535, got %d", f.port)
 	}
 	if f.timeoutSec < 1 {
 		return nil, fmt.Errorf("--timeout must be at least 1 second, got %d", f.timeoutSec)
+	}
+	const maxTimeoutSec = 24 * 60 * 60 // guards the multiplications in main and pageBudget
+	if f.timeoutSec > maxTimeoutSec {
+		return nil, fmt.Errorf("--timeout must be at most %d seconds (one day), got %d", maxTimeoutSec, f.timeoutSec)
 	}
 	const maxAllowedMB = 1024 * 1024 // 1 TB; guards the byte multiplication in main
 	if f.maxMB < 0 || f.maxMB > maxAllowedMB {
@@ -5283,7 +5537,15 @@ func validateFlags(f startFlags) (*startConfig, error) {
 	for _, o := range strings.Split(f.rawOrigins, ",") {
 		if trimmed := strings.TrimSpace(o); trimmed != "" {
 			start.origins = append(start.origins, trimmed)
+			// Only a warning, and the value stays as given: up to v1.4.1
+			// such a command line started without a word.
+			if problem := originProblem(trimmed); problem != "" {
+				start.warnings = append(start.warnings, fmt.Sprintf("--origin %q matches no website: %s", trimmed, problem))
+			}
 		}
+	}
+	if f.originSet && len(start.origins) == 0 {
+		start.warnings = append(start.warnings, "--origin is empty — EVERY website is allowed to use this proxy (the token is still required)")
 	}
 
 	// Go's flag package stops at the first non-flag argument, so everything
@@ -5396,6 +5658,61 @@ func isStrictOrigin(o string) bool {
 		return h == "localhost" || h == "127.0.0.1"
 	}
 	return false
+}
+
+// originProblem explains why o can never equal the Origin header of a browser,
+// or returns "" when it can. isOriginAllowed compares the text as given, so a
+// trailing slash is enough to lock every website out — and the tool then only
+// sees that it cannot reach the proxy.
+//
+// Unlike isStrictOrigin it accepts whatever a browser can send: "null", http
+// origins, and other schemes (browser extensions, desktop apps), whose rules
+// are not known here.
+func originProblem(o string) string {
+	if strings.EqualFold(o, "null") {
+		return ""
+	}
+	switch {
+	case strings.ContainsAny(o, quoteChars):
+		return "remove the quotation marks, they are part of the value"
+	case o == "*":
+		return "there is no wildcard; to allow every website leave --origin out"
+	case strings.Contains(o, "*"):
+		return "wildcards are not supported; list every origin"
+	}
+	scheme, rest, ok := strings.Cut(o, "://")
+	if !ok {
+		return `the scheme is missing, write it as "https://host" or "https://host:port"`
+	}
+	scheme = strings.ToLower(scheme)
+	defaultPort := map[string]string{"http": ":80", "https": ":443"}[scheme]
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		const why = "an origin has no path, query or slash at the end"
+		if i == 0 {
+			return why
+		}
+		return fmt.Sprintf("%s, write %q", why, scheme+"://"+strings.TrimSuffix(rest[:i], defaultPort))
+	}
+	if defaultPort == "" {
+		return ""
+	}
+	u, err := url.Parse(o)
+	if err != nil || u.Hostname() == "" {
+		return `not a valid origin, write it as "https://host" or "https://host:port"`
+	}
+	switch port := u.Port(); {
+	case u.User != nil:
+		return "an origin has no user name"
+	case !isASCII(u.Host):
+		return "browsers send internationalised names in Punycode (xn--…)"
+	case port == defaultPort[1:]:
+		return fmt.Sprintf("browsers leave out the default port, write %q", scheme+"://"+strings.TrimSuffix(rest, defaultPort))
+	case port != "" || strings.HasSuffix(u.Host, ":"):
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
+			return "the port must be a number between 1 and 65535"
+		}
+	}
+	return ""
 }
 
 // bannerInfo is what the start-up banner shows.
@@ -5525,10 +5842,278 @@ func bannerLines(b bannerInfo) []string {
 }
 
 // -----------------------------------------------------------------------
+// DNS servers (--dns)
+// -----------------------------------------------------------------------
+
+// parseDNSServers parses --dns: a comma-separated list of servers, or "system"
+// for the operating system's resolver (nil servers). Port 53 is added where
+// none is given. A value that could never answer a query is an error, because
+// every request would otherwise fail later with dns_error. warnings are banner
+// lines for values that are valid but look like a mistake.
+//
+// Everything that worked before v1.5.0 still does, including host names
+// (looked up through the system resolver), service names as port and ":53"
+// for this machine.
+func parseDNSServers(raw string) (servers, warnings []string, err error) {
+	if strings.EqualFold(strings.TrimSpace(raw), "system") {
+		return nil, nil, nil
+	}
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		host, port, err := net.SplitHostPort(entry)
+		server := entry
+		if err != nil {
+			// No port. An IPv6 address may come with or without brackets.
+			host, port = entry, "53"
+			if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+				host = host[1 : len(host)-1]
+			}
+			if host == "" {
+				return nil, nil, fmt.Errorf("--dns entry %q: the address is missing", entry)
+			}
+			server = net.JoinHostPort(host, port)
+		}
+		if n, err := net.LookupPort("udp", port); err != nil || n < 1 {
+			return nil, nil, fmt.Errorf("--dns entry %q: the port must be a number between 1 and 65535", entry)
+		}
+		// netip accepts a zone (fe80::1%eth0), which a link-local server needs.
+		if _, err := netip.ParseAddr(host); err != nil && host != "" {
+			// Underscores are no host name syntax, but container networks
+			// use and resolve them.
+			name := normHost(host)
+			if !validHostName(strings.ReplaceAll(name, "_", "a")) {
+				return nil, nil, fmt.Errorf("--dns entry %q: not an IP address or host name (e.g. \"9.9.9.9\", \"9.9.9.9:53\", \"[2620:fe::fe]:53\")", entry)
+			}
+			if name != "localhost" && !strings.Contains(name, ".") {
+				warnings = append(warnings, fmt.Sprintf("--dns %q is used as the host name of a DNS server (for the DNS of the operating system pass exactly --dns system)", entry))
+			}
+		}
+		servers = append(servers, server)
+	}
+	if len(servers) == 0 {
+		return nil, nil, errors.New("--dns requires at least one server or \"system\"")
+	}
+	return servers, warnings, nil
+}
+
+// dnsServerWait is how long one of several DNS servers may take before the
+// next one is asked.
+const dnsServerWait = 2 * time.Second
+
+// dnsFailover is the Dial hook of the --dns resolver. All queries go to one
+// server until it fails; then the next one takes over, in list order, and
+// stays. Go's resolver sends the A and AAAA queries at the same time and, with
+// a single nameserver in resolv.conf, tries each only twice — so rotating
+// through the servers on every query, as up to v1.4.1, kept hitting a dead one.
+//
+// A failure is a dial or read error, a timeout, or an answer that is an error
+// of the server (SERVFAIL, REFUSED, …). A UDP dial never fails for a silent
+// server, so the connection itself has to be watched (dnsWatch).
+type dnsFailover struct {
+	servers []string
+	wait    time.Duration
+	// cur counts failovers and only ever grows; cur modulo len(servers) is
+	// the current server.
+	cur atomic.Uint64
+}
+
+// newDNSResolver returns a resolver that asks servers ("host:port", at least
+// one), giving each of several at most wait per query.
+func newDNSResolver(servers []string, wait time.Duration) *net.Resolver {
+	f := &dnsFailover{servers: servers, wait: wait}
+	return &net.Resolver{PreferGo: true, Dial: f.dial}
+}
+
+// failed moves on from the server that was current at count seen. Concurrent
+// queries that failed on the same server move on once, not twice, which would
+// skip a healthy one; a late failure of an earlier server changes nothing.
+func (f *dnsFailover) failed(seen uint64) {
+	f.cur.CompareAndSwap(seen, seen+1)
+}
+
+// limit caps deadline at wait from now. With a single server there is nobody
+// to move on to, so it keeps the resolver's own timeout.
+func (f *dnsFailover) limit(deadline time.Time) time.Time {
+	if len(f.servers) < 2 {
+		return deadline
+	}
+	if latest := time.Now().Add(f.wait); deadline.IsZero() || deadline.After(latest) {
+		return latest
+	}
+	return deadline
+}
+
+// dial connects to the current server, whatever server Go's resolver asks for
+// (that one comes from resolv.conf). A server that cannot even be dialled —
+// TCP, or no route to it — is replaced at once.
+func (f *dnsFailover) dial(ctx context.Context, network, _ string) (net.Conn, error) {
+	var lastErr error
+	for range f.servers {
+		seen := f.cur.Load()
+		dialer := net.Dialer{Deadline: f.limit(time.Time{})}
+		conn, err := dialer.DialContext(ctx, network, f.servers[seen%uint64(len(f.servers))])
+		if err == nil {
+			w := dnsWatch{f: f, seen: seen}
+			switch c := conn.(type) {
+			case *net.UDPConn:
+				return &dnsUDPConn{UDPConn: c, watch: w}, nil
+			case *net.TCPConn:
+				return &dnsTCPConn{TCPConn: c, watch: w}, nil
+			}
+			return conn, nil
+		}
+		lastErr = err
+		if errors.Is(ctx.Err(), context.Canceled) {
+			break // the caller gave up; that says nothing about the server
+		}
+		f.failed(seen)
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+// dnsWatch reports the failure of one DNS exchange to its dnsFailover.
+type dnsWatch struct {
+	f    *dnsFailover
+	seen uint64 // f.cur when the connection was made
+}
+
+// result looks at what a read returned: b is the data, rcodeAt the index in b
+// of the header byte whose low half is the response code.
+func (w dnsWatch) result(b []byte, rcodeAt int, err error) {
+	if err != nil {
+		w.f.failed(w.seen)
+		return
+	}
+	if rcodeAt >= 0 && rcodeAt < len(b) {
+		// 0 is success, 3 "no such name": a proper answer both.
+		if rcode := b[rcodeAt] & 0x0f; rcode != 0 && rcode != 3 {
+			w.f.failed(w.seen)
+		}
+	}
+}
+
+// dnsUDPConn embeds *net.UDPConn, not net.Conn: Go's resolver recognises UDP
+// by the net.PacketConn methods and would speak TCP framing otherwise.
+type dnsUDPConn struct {
+	*net.UDPConn
+	watch dnsWatch
+}
+
+func (c *dnsUDPConn) SetDeadline(t time.Time) error {
+	return c.UDPConn.SetDeadline(c.watch.f.limit(t))
+}
+
+func (c *dnsUDPConn) Read(b []byte) (int, error) {
+	n, err := c.UDPConn.Read(b)
+	c.watch.result(b[:n], 3, err)
+	return n, err
+}
+
+// dnsTCPConn is the same for TCP (truncated answers, "options use-vc"). The
+// message follows a two-byte length and may arrive in pieces.
+type dnsTCPConn struct {
+	*net.TCPConn
+	watch dnsWatch
+	off   int // bytes read so far
+}
+
+func (c *dnsTCPConn) SetDeadline(t time.Time) error {
+	return c.TCPConn.SetDeadline(c.watch.f.limit(t))
+}
+
+func (c *dnsTCPConn) Read(b []byte) (int, error) {
+	n, err := c.TCPConn.Read(b)
+	c.watch.result(b[:n], 2+3-c.off, err)
+	c.off += n
+	return n, err
+}
+
+// -----------------------------------------------------------------------
+// Local server
+// -----------------------------------------------------------------------
+
+// listenLocal opens the proxy's listener, on the loopback interface only. Port
+// 0 picks a free port, so the real one has to be read off the listener.
+func listenLocal(port int) (listener net.Listener, actualPort int, err error) {
+	listener, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return nil, 0, err
+	}
+	return listener, listener.Addr().(*net.TCPAddr).Port, nil
+}
+
+// newLocalServer registers the routes and returns the server for them.
+func newLocalServer(cfg *config, client *http.Client) *http.Server {
+	mux := http.NewServeMux()
+	mux.Handle("/proxy", proxyHandler(cfg, client))
+	mux.Handle("/inspect", inspectHandler(cfg, client))
+	mux.Handle("/page", pageHandler(cfg, client))
+
+	// No token needed, but CORS for the browser.
+	mux.Handle("/ping", pingHandler(cfg))
+	mux.Handle("/version", versionHandler(cfg))
+
+	return &http.Server{
+		// Every route sits behind the Host check, including /ping and /version.
+		Handler:           localhostOnly(cfg, mux),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+}
+
+// shutdownLimit is how long a stopping proxy waits for its connections. A
+// browser may hold one open that never carried a request, and net/http counts
+// that as busy for its first five seconds.
+const shutdownLimit = 3 * time.Second
+
+// serveUntilSignal serves on listener until quit delivers a signal, then shuts
+// down and returns nil; at most limit later every connection is closed. Any
+// other end of the server is returned as an error.
+//
+// The first signal cancels the context every request derives from, so running
+// upstream requests end at once instead of holding up the exit. It also ends
+// the delivery to quit: a second Ctrl+C gets the default treatment and kills
+// the process.
+func serveUntilSignal(server *http.Server, listener net.Listener, quit chan os.Signal, limit time.Duration) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server.BaseContext = func(net.Listener) context.Context { return ctx }
+
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	select {
+	case err := <-served:
+		return err
+	case <-quit:
+	}
+	signal.Stop(quit)
+	fmt.Println("\nShutting down…")
+	cancel()
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), limit)
+	defer shutdownCancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		if !errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("warn: shutdown error: %v", err)
+		}
+		_ = server.Close()
+	}
+	return nil
+}
+
+// -----------------------------------------------------------------------
 // Entry point
 // -----------------------------------------------------------------------
 
 func main() {
+	log.SetOutput(logSanitizer{os.Stderr})
+
 	// ---- CLI flags -------------------------------------------------------
 	port := flag.Int("port", 0, "TCP port to listen on (0 = random free port)")
 	rawOrigins := flag.String("origin", "", "Comma-separated list of allowed Origins, e.g. https://mytool.example.com")
@@ -5552,11 +6137,14 @@ func main() {
 	}
 
 	// ---- Validate flags --------------------------------------------------
+	originSet := false
+	flag.Visit(func(f *flag.Flag) { originSet = originSet || f.Name == "origin" })
 	start, err := validateFlags(startFlags{
 		port:          *port,
 		timeoutSec:    *timeoutSec,
 		maxMB:         *maxMB,
 		rawOrigins:    *rawOrigins,
+		originSet:     originSet,
 		allowAnyHost:  *allowAnyHost,
 		allowLocal:    allowLocal.values,
 		allowLocalSet: allowLocal.set,
@@ -5568,6 +6156,10 @@ func main() {
 		log.Fatalf("fatal: %v", err)
 	}
 	origins := start.origins
+	dnsServers, dnsWarnings, err := parseDNSServers(*rawDNS)
+	if err != nil {
+		log.Fatalf("fatal: %v", err)
+	}
 
 	// ---- Session token: new per start, or from --token-file ---------------
 	var token string
@@ -5582,37 +6174,11 @@ func main() {
 	}
 
 	// ---- Build DNS resolver -----------------------------------------------
-	var resolver *net.Resolver
-	var dnsLabel string
-	if strings.EqualFold(strings.TrimSpace(*rawDNS), "system") {
-		resolver = net.DefaultResolver
-		dnsLabel = "system"
-	} else {
-		var dnsServers []string
-		for _, s := range strings.Split(*rawDNS, ",") {
-			s = strings.TrimSpace(s)
-			if s != "" {
-				// Ensure host:port format.
-				if _, _, err := net.SplitHostPort(s); err != nil {
-					s = net.JoinHostPort(s, "53")
-				}
-				dnsServers = append(dnsServers, s)
-			}
-		}
-		if len(dnsServers) == 0 {
-			log.Fatal("fatal: --dns requires at least one server or \"system\"")
-		}
+	resolver := net.DefaultResolver
+	dnsLabel := "system"
+	if dnsServers != nil {
+		resolver = newDNSResolver(dnsServers, dnsServerWait)
 		dnsLabel = strings.Join(dnsServers, ", ")
-		var dnsIndex atomic.Uint64
-		resolver = &net.Resolver{
-			PreferGo: true,
-			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				// Round-robin across configured servers.
-				idx := int(dnsIndex.Add(1)-1) % len(dnsServers)
-				var d net.Dialer
-				return d.DialContext(ctx, network, dnsServers[idx])
-			},
-		}
 	}
 
 	cfg := &config{
@@ -5630,30 +6196,17 @@ func main() {
 	httpClient := newUpstreamClient(cfg)
 
 	// ---- Create listener on localhost only -------------------------------
-	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", cfg.port))
+	listener, actualPort, err := listenLocal(cfg.port)
 	if err != nil {
 		log.Fatalf("fatal: could not bind to port %d: %v", cfg.port, err)
 	}
-	// Retrieve the actual port (relevant when port 0 was requested).
-	actualPort := listener.Addr().(*net.TCPAddr).Port
+	// The real port when port 0 was requested; the own-port block needs it.
 	cfg.port = actualPort
+	server := newLocalServer(cfg, httpClient)
 
-	// ---- Register routes -------------------------------------------------
-	mux := http.NewServeMux()
-	mux.Handle("/proxy", proxyHandler(cfg, httpClient))
-	mux.Handle("/inspect", inspectHandler(cfg, httpClient))
-	mux.Handle("/page", pageHandler(cfg, httpClient))
-
-	// No token needed, but CORS for the browser.
-	mux.Handle("/ping", pingHandler(cfg))
-	mux.Handle("/version", versionHandler(cfg))
-
-	server := &http.Server{
-		// Every route sits behind the Host check, including /ping and /version.
-		Handler:           localhostOnly(cfg, mux),
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
+	// Before the banner, which already offers Ctrl+C.
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
 
 	// ---- Print startup information ---------------------------------------
 	for _, line := range bannerLines(bannerInfo{
@@ -5666,29 +6219,14 @@ func main() {
 		origins:      origins,
 		allowAnyHost: cfg.allowAnyHost,
 		allowLocal:   cfg.allowLocal,
-		warnings:     start.warnings,
+		warnings:     append(start.warnings, dnsWarnings...),
 	}) {
 		fmt.Println(line)
 	}
 
-	// ---- Graceful shutdown -----------------------------------------------
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
-
-	go func() {
-		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("fatal: server error: %v", err)
-		}
-	}()
-
-	<-quit
-	fmt.Println("\nShutting down…")
-
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer shutdownCancel()
-
-	if err := server.Shutdown(shutdownCtx); err != nil {
-		log.Printf("warn: shutdown error: %v", err)
+	// ---- Serve until Ctrl+C ----------------------------------------------
+	if err := serveUntilSignal(server, listener, quit, shutdownLimit); err != nil {
+		log.Fatalf("fatal: server error: %v", err)
 	}
 	fmt.Println("Bye.")
 }

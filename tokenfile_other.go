@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 )
 
 func openTokenFile(path string) (*os.File, error) {
@@ -44,23 +43,14 @@ func tokenPathWarning(path string) string {
 	if runtime.GOOS != "windows" {
 		return ""
 	}
-	clean := filepath.Clean(path)
+	var bases []string
 	for _, env := range []string{"LOCALAPPDATA", "USERPROFILE"} {
-		base := os.Getenv(env)
-		if base == "" {
-			continue
+		if base := os.Getenv(env); base != "" {
+			bases = append(bases, filepath.Clean(base))
 		}
-		base = filepath.Clean(base)
-		if strings.EqualFold(clean, base) {
-			continue
-		}
-		prefix := base
-		if !strings.HasSuffix(prefix, `\`) {
-			prefix += `\`
-		}
-		if len(clean) > len(prefix) && strings.EqualFold(clean[:len(prefix)], prefix) {
-			return ""
-		}
+	}
+	if underWindowsFolder(filepath.Clean(path), bases...) {
+		return ""
 	}
 	return "token file outside your user profile — other users may be able to read it"
 }

@@ -187,11 +187,12 @@ func TestCompat13_ValidateFlagsWithoutNewFlags(t *testing.T) {
 		}
 	}
 
-	// --origin is parsed exactly as in v1.3.0 and, without --allow-local, not
-	// validated at all: "null", "*", http origins and paths keep working.
-	for _, raw := range []string{
-		"", ",", " , ", "https://www.jpkc.com", " https://a.example , ,https://b.example ",
-		"null", "*", "http://www.example.com", "https://www.example.com/tools/", "https://x.example?y",
+	// --origin is parsed exactly as in v1.3.0 and, without --allow-local,
+	// never a start-up error: "null", "*", http origins and paths keep
+	// starting. Since v1.5.0 a value no browser can send gets a warning.
+	for raw, warnings := range map[string]int{
+		"": 0, ",": 0, " , ": 0, "https://www.jpkc.com": 0, " https://a.example , ,https://b.example ": 0,
+		"null": 0, "*": 1, "http://www.example.com": 0, "https://www.example.com/tools/": 1, "https://x.example?y": 1,
 	} {
 		f := base
 		f.rawOrigins = raw
@@ -203,8 +204,8 @@ func TestCompat13_ValidateFlagsWithoutNewFlags(t *testing.T) {
 		if !slices.Equal(start.origins, v13Origins(raw)) {
 			t.Errorf("--origin %q parsed to %q, v1.3.0 parsed %q", raw, start.origins, v13Origins(raw))
 		}
-		if start.allowLocal != nil || len(start.warnings) != 0 {
-			t.Errorf("--origin %q: allowLocal %v, warnings %q, want none", raw, start.allowLocal, start.warnings)
+		if start.allowLocal != nil || len(start.warnings) != warnings {
+			t.Errorf("--origin %q: allowLocal %v, warnings %q, want none and %d", raw, start.allowLocal, start.warnings, warnings)
 		}
 	}
 
