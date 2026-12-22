@@ -478,7 +478,12 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(v); err != nil {
+	// HTML escaping protects JSON embedded in a page; this is application/json
+	// with nosniff. It would turn every "<", ">" and "&" of a page's HTML into
+	// six bytes, in the response and in the encoder's buffer.
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
 		log.Printf("warn: could not encode JSON response: %v", err)
 	}
 }
@@ -1730,8 +1735,9 @@ type inspectResponse struct {
 	// target URL (RFC 3986) to an absolute URL without userinfo. Empty unless
 	// the response is a 3xx with a usable Location.
 	Location string `json:"location,omitempty"`
-	// Truncated reports that the body (body=1) hit MaxBodySize, either on the
-	// wire or after decoding.
+	// Truncated reports that the body (body=1) is incomplete: it hit
+	// MaxBodySize, either on the wire or after decoding, or its transfer broke
+	// off (BodyError).
 	Truncated bool `json:"truncated"`
 	// MaxBodySize is the configured body cap in bytes; 0 means unlimited.
 	MaxBodySize int64 `json:"maxBodySize"`
@@ -1739,6 +1745,12 @@ type inspectResponse struct {
 	// that could not be decoded. Body then holds only what was decoded — never
 	// the raw compressed bytes.
 	DecodeError bool `json:"decodeError,omitempty"`
+	// BodyError says why the transfer of the body (body=1) broke off after the
+	// headers had arrived. Body then holds what came before that.
+	BodyError *proxyError `json:"bodyError,omitempty"`
+	// InvalidUTF8 reports that the body (body=1) is not UTF-8 — usually a page
+	// in ISO-8859-1 or windows-1252. Each such byte reads U+FFFD in Body.
+	InvalidUTF8 bool `json:"invalidUtf8,omitempty"`
 	// Error is only set with diag=1, when the upstream request failed. The
 	// response is then HTTP 200 with Status 0, so the caller gets the error
 	// class and — for tls_error — the certificate details in one object.
@@ -2785,6 +2797,9 @@ func inspectHandler(cfg *config, client *http.Client) http.Handler {
 			return
 		}
 		target := auth.target
+		if auth.creds != nil {
+			w.Header().Set("Cache-Control", "no-store") // private data, as on /proxy (AUTH-10)
+		}
 		// Carried to the dialer and the TLS probe (see proxyHandler), and to
 		// every upstream request: userinfo credentials (AUTH-13) go only to
 		// the start URL's origin and never with a method override.
@@ -2925,6 +2940,8 @@ func inspectHandler(cfg *config, client *http.Client) http.Handler {
 			Truncated:   body.truncated,
 			MaxBodySize: cfg.maxResponseBytes,
 			DecodeError: body.decodeError,
+			BodyError:   body.bodyError(ctx),
+			InvalidUTF8: body.invalidUTF8,
 		}
 
 		writeCORSHeaders(w, r, cfg)
@@ -3071,8 +3088,10 @@ func trimPartialUTF8(b []byte) []byte {
 type cappedBody struct {
 	data        []byte // decoded text — never raw compressed bytes
 	rawSize     int    // bytes read off the wire, before decoding
-	truncated   bool   // the wire bytes or the decoded text hit the cap
+	truncated   bool   // the wire bytes or the decoded text hit the cap, or readErr
 	decodeError bool   // the Content-Encoding could not be decoded; data is what was
+	invalidUTF8 bool   // data is not UTF-8 text; JSON replaces the bytes with U+FFFD
+	readErr     error  // the transfer broke off (abort, timeout); data is what arrived
 }
 
 // knownContentCodings holds the registered compressing or encrypting content
@@ -3115,14 +3134,16 @@ func contentCodings(field string) []string {
 //     otherwise they get the same treatment as an undecodable coding.
 //
 // A stream that breaks off midway keeps what was decoded, also with
-// decodeError — unless the cap cut the wire bytes, which ends every decoder
-// early and is truncation, not corruption.
+// decodeError — unless the wire bytes were cut, by the cap or by a failed
+// transfer (readErr), which ends every decoder early and is truncation, not
+// corruption.
 func readDecodedBody(r io.Reader, encoding string, limit int64) cappedBody {
 	raw, rawTruncated, err := readCapped(r, limit)
 	if err != nil {
 		log.Printf("warn: error reading upstream body: %v", err)
 	}
-	body := cappedBody{data: raw, rawSize: len(raw), truncated: rawTruncated}
+	rawTruncated = rawTruncated || err != nil
+	body := cappedBody{data: raw, rawSize: len(raw), truncated: rawTruncated, readErr: err}
 
 	codings := contentCodings(encoding)
 	if len(codings) > 0 && len(raw) > 0 {
@@ -3144,7 +3165,7 @@ func readDecodedBody(r io.Reader, encoding string, limit int64) cappedBody {
 			body.data, body.decodeError = nil, true
 		case dec == nil && !known:
 			// Unregistered token: plain text mislabelled, or binary. A cut
-			// through a multi-byte character at the cap is not binary.
+			// through a multi-byte character is not binary.
 			check := raw
 			if rawTruncated {
 				check = trimPartialUTF8(raw)
@@ -3167,10 +3188,27 @@ func readDecodedBody(r io.Reader, encoding string, limit int64) cappedBody {
 		}
 	}
 
+	if body.readErr != nil {
+		body.decodeError = false // the broken transfer is the reason
+	}
 	if body.truncated {
 		body.data = trimPartialUTF8(body.data)
 	}
+	check := body.data
+	if body.decodeError {
+		check = trimPartialUTF8(check) // the decoder may have stopped inside a character
+	}
+	body.invalidUTF8 = !utf8.Valid(check)
 	return body
+}
+
+// bodyError is the error object for a body whose transfer broke off, or nil.
+// ctx is the context of the request the body belongs to.
+func (b *cappedBody) bodyError(ctx context.Context) *proxyError {
+	if b.readErr == nil {
+		return nil
+	}
+	return upstreamFailure(ctx, b.readErr)
 }
 
 // -----------------------------------------------------------------------
@@ -3276,14 +3314,22 @@ type pageResponse struct {
 	TransferSize    int                 `json:"transferSize"`
 	ContentEncoding string              `json:"contentEncoding"`
 	Error           *proxyError         `json:"error"`
-	// Truncated reports that the body hit MaxBodySize, on the wire or after
-	// decoding; HTML then ends at the cap (on a UTF-8 boundary).
+	// Truncated reports that the body is incomplete: it hit MaxBodySize, on the
+	// wire or after decoding, or its transfer broke off (BodyError). HTML then
+	// ends there (on a UTF-8 boundary).
 	Truncated bool `json:"truncated"`
 	// MaxBodySize is the configured body cap in bytes; 0 means unlimited.
 	MaxBodySize int64 `json:"maxBodySize"`
 	// DecodeError reports a Content-Encoding that could not be decoded. HTML
 	// then holds only what was decoded — never the raw compressed bytes.
 	DecodeError bool `json:"decodeError,omitempty"`
+	// BodyError says why the transfer of the final page broke off after its
+	// headers had arrived. HTML then holds what came before that, and Error
+	// stays null: the page was reached.
+	BodyError *proxyError `json:"bodyError,omitempty"`
+	// InvalidUTF8 reports that the page is not UTF-8 — usually ISO-8859-1 or
+	// windows-1252. Each such byte reads U+FFFD in HTML.
+	InvalidUTF8 bool `json:"invalidUtf8,omitempty"`
 }
 
 // formatRawHeaders renders response headers as a raw string (one per line),
@@ -3522,6 +3568,9 @@ func pageHandler(cfg *config, client *http.Client) http.Handler {
 			return
 		}
 		target := auth.target
+		if auth.creds != nil {
+			w.Header().Set("Cache-Control", "no-store") // private data, as on /proxy (AUTH-10)
+		}
 		// Carried to the redirect tracer, the dialer and the TLS probe (see
 		// proxyHandler), and the userinfo credentials to every upstream
 		// request (see inspectHandler).
@@ -3603,9 +3652,10 @@ func pageHandler(cfg *config, client *http.Client) http.Handler {
 
 		// Transfer size = raw compressed bytes received from upstream. Prefer
 		// the upstream Content-Length, but only when it is a sane value — it is
-		// attacker-controlled and would otherwise land in the JSON verbatim.
+		// attacker-controlled and would otherwise land in the JSON verbatim —
+		// and only when the transfer did not break off before that.
 		transferSize := body.rawSize
-		if cl := resp.Header.Get("Content-Length"); cl != "" {
+		if cl := resp.Header.Get("Content-Length"); cl != "" && body.readErr == nil {
 			if n, convErr := strconv.Atoi(cl); convErr == nil && n >= 0 {
 				transferSize = n
 			}
@@ -3671,6 +3721,8 @@ func pageHandler(cfg *config, client *http.Client) http.Handler {
 			Truncated:       body.truncated,
 			MaxBodySize:     cfg.maxResponseBytes,
 			DecodeError:     body.decodeError,
+			BodyError:       body.bodyError(ctx),
+			InvalidUTF8:     body.invalidUTF8,
 		}
 
 		writeCORSHeaders(w, r, cfg)
