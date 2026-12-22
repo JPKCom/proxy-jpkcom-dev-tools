@@ -555,11 +555,17 @@ func authorizeRequest(w http.ResponseWriter, r *http.Request, cfg *config, endpo
 		return nil, false
 	}
 
+	// ParseRequestURI expects no fragment and would escape a "#" into the path.
+	// The fragment is the browser's business and never sent (RFC 9110 §7.1); a
+	// "#" that belongs to the path arrives here as "%23".
+	rawTarget, _, _ = strings.Cut(rawTarget, "#")
 	target, err := url.ParseRequestURI(rawTarget)
 	if err != nil || (target.Scheme != "https" && target.Scheme != "http") {
 		writeJSONError(w, r, cfg, "bad_request", "'url' must be a valid http/https URL", http.StatusBadRequest)
 		return nil, false
 	}
+
+	escapeQuerySpaces(target)
 
 	// Credentials for the target (AUTH-2 … AUTH-13). Also strips userinfo
 	// from target, so it never reaches a request, a header, JSON or a log.
@@ -3104,6 +3110,13 @@ func lastLocation(h http.Header) string {
 	return vals[len(vals)-1]
 }
 
+// escapeQuerySpaces writes a literal space in u's query as "%20", as browsers
+// do. net/url keeps the query verbatim, and "GET /?q=a b HTTP/1.1" is a
+// malformed request line that strict servers answer with 400.
+func escapeQuerySpaces(u *url.URL) {
+	u.RawQuery = strings.ReplaceAll(u.RawQuery, " ", "%20")
+}
+
 // resolveRedirect resolves a Location value against the URL that returned it
 // (RFC 3986 §5.2, which url.ResolveReference implements). Userinfo is dropped,
 // like the PHP proxy does, and only http/https targets are accepted.
@@ -3114,6 +3127,7 @@ func resolveRedirect(base *url.URL, loc string) (*url.URL, error) {
 	}
 	next := base.ResolveReference(ref)
 	next.User = nil
+	escapeQuerySpaces(next)
 	if next.Scheme != "http" && next.Scheme != "https" {
 		return nil, errUnsupportedRedirectScheme
 	}
