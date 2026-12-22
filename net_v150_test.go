@@ -732,6 +732,9 @@ func TestOriginProblem(t *testing.T) {
 
 func TestRejectedOriginLog(t *testing.T) {
 	buf := captureLog(t)
+	rejectedOrigins.mu.Lock() // earlier tests (and -count) left entries
+	rejectedOrigins.seen = nil
+	rejectedOrigins.mu.Unlock()
 	cfg := newTestConfig() // allows https://test.example.com only
 	const evil = "https://rejected-log-test.example"
 	ask := func(method, path, origin string, h http.Handler) {
@@ -1166,9 +1169,12 @@ func TestMain_Interrupt(t *testing.T) {
 		}
 		defer c.Close()
 		p.get(t, "/ping") // served after c was accepted
-		_ = p.cmd.Process.Signal(os.Interrupt)
+		// SIGTERM, not SIGINT: a shell starts background jobs with SIGINT
+		// ignored, the tests inherit that, and so would main() here once it
+		// stops handling signals. The code path is the same for both.
+		_ = p.cmd.Process.Signal(syscall.SIGTERM)
 		waitFor(t, "shutdown message", func() bool { return strings.Contains(p.out.String(), "Shutting down") })
-		_ = p.cmd.Process.Signal(os.Interrupt)
+		_ = p.cmd.Process.Signal(syscall.SIGTERM)
 		exits(p)
 		if code := p.cmd.ProcessState.ExitCode(); code == 0 || strings.Contains(p.out.String(), "Bye.") {
 			t.Errorf("exit code %d, want the process killed by the second signal:\n%s", code, p.out.String())
