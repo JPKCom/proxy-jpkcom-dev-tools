@@ -17,6 +17,7 @@
 < X-Upstream-Ip: 127.0.0.1
 < X-Upstream-Protocol: HTTP/1.1
 < X-Upstream-Timing: dns=<ms>;tcp=<ms>;ssl=<ms>;ttfb=<ms>;total=<ms>
+< X-Upstream-Truncated: 1
 
 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN
 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLM

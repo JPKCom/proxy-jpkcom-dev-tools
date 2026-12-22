@@ -13,13 +13,13 @@
 < Access-Control-Allow-Private-Network: true
 < Access-Control-Expose-Headers: Content-Length, Content-Type, Date, X-Upstream-Content-Encoding, X-Upstream-Content-Length, X-Upstream-Final-URL, X-Upstream-IP, X-Upstream-Location, X-Upstream-Protocol, X-Upstream-Redirects, X-Upstream-Timing, X-Upstream-Truncated
 < Access-Control-Max-Age: 600
-< Content-Length: 273
+< Content-Length: 297
 < Content-Type: application/json
 < Date: <date>
 < Vary: Origin
 < Vary: X-Target-Authorization
 < X-Content-Type-Options: nosniff
-< X-Upstream-Content-Length: 273
+< X-Upstream-Content-Length: 297
 < X-Upstream-Ip: 127.0.0.1
 < X-Upstream-Protocol: HTTP/1.1
 < X-Upstream-Timing: dns=<ms>;tcp=<ms>;ssl=<ms>;ttfb=<ms>;total=<ms>
@@ -32,6 +32,9 @@
     ],
     "Connection": [
       "close"
+    ],
+    "Content-Length": [
+      "27"
     ],
     "Content-Type": [
       "application/x-www-form-urlencoded"

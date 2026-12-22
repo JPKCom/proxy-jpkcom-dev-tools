@@ -8,6 +8,7 @@
 < Access-Control-Allow-Origin: https://test.example.com
 < Access-Control-Allow-Private-Network: true
 < Access-Control-Max-Age: 600
+< Cache-Control: no-store
 < Content-Type: application/json
 < Vary: Origin
 < X-Content-Type-Options: nosniff
