@@ -495,6 +495,48 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 // -----------------------------------------------------------------------
+// Log output
+// -----------------------------------------------------------------------
+
+// logSanitizer is the output of the standard logger (main sets it). It
+// replaces every character that is not printable by its Go escape, so text a
+// target controls cannot drive the terminal the proxy runs in or hide part of
+// a line. Error texts carry such text unquoted: a host name from a redirect
+// may contain C1 controls (U+009B starts a terminal sequence just like ESC [)
+// and bidi overrides, and net.DNSError prints it as it is.
+//
+// The logger writes one complete entry per call; only its final newline stays.
+type logSanitizer struct {
+	w io.Writer
+}
+
+func (l logSanitizer) Write(p []byte) (int, error) {
+	line, newline := bytes.CutSuffix(p, []byte("\n"))
+	out := make([]byte, 0, len(p)+16)
+	for len(line) > 0 {
+		r, size := utf8.DecodeRune(line)
+		switch {
+		case r == utf8.RuneError && size == 1:
+			// Not UTF-8: a raw 0x9b is a control character, too.
+			out = fmt.Appendf(out, `\x%02x`, line[0])
+		case strconv.IsPrint(r):
+			out = append(out, line[:size]...)
+		default:
+			q := strconv.QuoteRune(r)
+			out = append(out, q[1:len(q)-1]...)
+		}
+		line = line[size:]
+	}
+	if newline {
+		out = append(out, '\n')
+	}
+	if _, err := l.w.Write(out); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// -----------------------------------------------------------------------
 // Shared handler preamble
 // -----------------------------------------------------------------------
 
@@ -545,6 +587,7 @@ func authorizeRequest(w http.ResponseWriter, r *http.Request, cfg *config, endpo
 	if !isOriginAllowed(r.Header.Get("Origin"), cfg.allowedOrigins) {
 		// Deliberately plain text and without CORS headers: this response is
 		// not meant to be readable by the origin that was just rejected.
+		rejectedOrigins.note(r.Header.Get("Origin"))
 		http.Error(w, "forbidden: origin not allowed", http.StatusForbidden)
 		return nil, false
 	}
@@ -3621,6 +3664,11 @@ func writeCORSHeaders(w http.ResponseWriter, r *http.Request, cfg *config) {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 	} else if len(cfg.allowedOrigins) == 0 {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
+	} else if origin != "" {
+		// A browser stops here: /ping stays unreadable, and after a preflight
+		// the request itself is never sent. So this is where a mistyped
+		// --origin shows up, not in authorizeRequest.
+		rejectedOrigins.note(origin)
 	}
 
 	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
@@ -3655,6 +3703,55 @@ func isOriginAllowed(origin string, allowed []string) bool {
 		}
 	}
 	return false
+}
+
+// maxRejectedOrigins and maxLoggedOrigin bound what rejectedOrigins keeps and
+// prints: a page can send as many requests as it likes.
+const (
+	maxRejectedOrigins = 20
+	maxLoggedOrigin    = 200 // bytes
+)
+
+// originLog writes one log line per rejected origin, so a user who mistyped
+// --origin sees why the tool cannot reach the proxy. A page that repeats its
+// requests adds nothing, and after maxRejectedOrigins different origins the
+// log says so once and stays quiet.
+type originLog struct {
+	mu   sync.Mutex
+	seen map[string]struct{}
+}
+
+// rejectedOrigins is the log for this process.
+var rejectedOrigins originLog
+
+// note logs a rejected origin unless it was logged before.
+func (l *originLog) note(origin string) {
+	shown := origin
+	if len(shown) > maxLoggedOrigin {
+		shown = shown[:maxLoggedOrigin]
+	}
+	l.mu.Lock()
+	_, known := l.seen[shown]
+	n := len(l.seen)
+	if !known && n <= maxRejectedOrigins {
+		if l.seen == nil {
+			l.seen = make(map[string]struct{})
+		}
+		l.seen[shown] = struct{}{}
+	}
+	l.mu.Unlock()
+
+	switch {
+	case known || n > maxRejectedOrigins:
+	case n == maxRejectedOrigins:
+		log.Print("rejected more origins; further ones are not logged")
+	case origin == "":
+		log.Print("rejected request without an Origin header: --origin allows listed websites only (logged once)")
+	case len(shown) < len(origin):
+		log.Printf("rejected origin %q… (shortened): not listed in --origin (logged once per origin)", shown)
+	default:
+		log.Printf("rejected origin %q: not listed in --origin (logged once per origin)", shown)
+	}
 }
 
 // -----------------------------------------------------------------------
@@ -5218,10 +5315,13 @@ func (f *optionalFlag) Set(v string) error {
 
 // startFlags are the raw command-line values validateFlags checks.
 type startFlags struct {
-	port         int
-	timeoutSec   int
-	maxMB        int64
-	rawOrigins   string
+	port       int
+	timeoutSec int
+	maxMB      int64
+	rawOrigins string
+	// originSet tells "--origin not given" from "given, but empty" (a banner
+	// warning; every origin is allowed either way).
+	originSet    bool
 	allowAnyHost bool
 	// allowLocal holds every --allow-local value; allowLocalSet tells "not
 	// given" (off) from "given, but empty" (a start-up error).
@@ -5251,15 +5351,20 @@ type startConfig struct {
 // single upstream request would fail instantly. Every error is fatal; main
 // prints it with a "fatal: " prefix.
 //
-// Without --allow-local and --token-file the checks are exactly those of
-// v1.3.0, plus a banner warning for positional arguments (which v1.3.0
-// ignored silently).
+// Without --allow-local and --token-file the checks are those of v1.3.0 plus
+// the upper bound of --timeout, and banner warnings for what v1.3.0 accepted
+// silently: positional arguments, an empty --origin and an --origin value no
+// browser can send.
 func validateFlags(f startFlags) (*startConfig, error) {
 	if f.port < 0 || f.port > 65535 {
 		return nil, fmt.Errorf("--port must be between 0 and 65535, got %d", f.port)
 	}
 	if f.timeoutSec < 1 {
 		return nil, fmt.Errorf("--timeout must be at least 1 second, got %d", f.timeoutSec)
+	}
+	const maxTimeoutSec = 24 * 60 * 60 // guards the multiplications in main and pageBudget
+	if f.timeoutSec > maxTimeoutSec {
+		return nil, fmt.Errorf("--timeout must be at most %d seconds (one day), got %d", maxTimeoutSec, f.timeoutSec)
 	}
 	const maxAllowedMB = 1024 * 1024 // 1 TB; guards the byte multiplication in main
 	if f.maxMB < 0 || f.maxMB > maxAllowedMB {
@@ -5270,7 +5375,15 @@ func validateFlags(f startFlags) (*startConfig, error) {
 	for _, o := range strings.Split(f.rawOrigins, ",") {
 		if trimmed := strings.TrimSpace(o); trimmed != "" {
 			start.origins = append(start.origins, trimmed)
+			// Only a warning, and the value stays as given: up to v1.4.1
+			// such a command line started without a word.
+			if problem := originProblem(trimmed); problem != "" {
+				start.warnings = append(start.warnings, fmt.Sprintf("--origin %q matches no website: %s", trimmed, problem))
+			}
 		}
+	}
+	if f.originSet && len(start.origins) == 0 {
+		start.warnings = append(start.warnings, "--origin is empty — EVERY website is allowed to use this proxy (the token is still required)")
 	}
 
 	// Go's flag package stops at the first non-flag argument, so everything
@@ -5383,6 +5496,61 @@ func isStrictOrigin(o string) bool {
 		return h == "localhost" || h == "127.0.0.1"
 	}
 	return false
+}
+
+// originProblem explains why o can never equal the Origin header of a browser,
+// or returns "" when it can. isOriginAllowed compares the text as given, so a
+// trailing slash is enough to lock every website out — and the tool then only
+// sees that it cannot reach the proxy.
+//
+// Unlike isStrictOrigin it accepts whatever a browser can send: "null", http
+// origins, and other schemes (browser extensions, desktop apps), whose rules
+// are not known here.
+func originProblem(o string) string {
+	if strings.EqualFold(o, "null") {
+		return ""
+	}
+	switch {
+	case strings.ContainsAny(o, quoteChars):
+		return "remove the quotation marks, they are part of the value"
+	case o == "*":
+		return "there is no wildcard; to allow every website leave --origin out"
+	case strings.Contains(o, "*"):
+		return "wildcards are not supported; list every origin"
+	}
+	scheme, rest, ok := strings.Cut(o, "://")
+	if !ok {
+		return `the scheme is missing, write it as "https://host" or "https://host:port"`
+	}
+	scheme = strings.ToLower(scheme)
+	defaultPort := map[string]string{"http": ":80", "https": ":443"}[scheme]
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		const why = "an origin has no path, query or slash at the end"
+		if i == 0 {
+			return why
+		}
+		return fmt.Sprintf("%s, write %q", why, scheme+"://"+strings.TrimSuffix(rest[:i], defaultPort))
+	}
+	if defaultPort == "" {
+		return ""
+	}
+	u, err := url.Parse(o)
+	if err != nil || u.Hostname() == "" {
+		return `not a valid origin, write it as "https://host" or "https://host:port"`
+	}
+	switch port := u.Port(); {
+	case u.User != nil:
+		return "an origin has no user name"
+	case !isASCII(u.Host):
+		return "browsers send internationalised names in Punycode (xn--…)"
+	case port == defaultPort[1:]:
+		return fmt.Sprintf("browsers leave out the default port, write %q", scheme+"://"+strings.TrimSuffix(rest, defaultPort))
+	case port != "" || strings.HasSuffix(u.Host, ":"):
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
+			return "the port must be a number between 1 and 65535"
+		}
+	}
+	return ""
 }
 
 // bannerInfo is what the start-up banner shows.
@@ -5709,6 +5877,8 @@ func (c *dnsTCPConn) Read(b []byte) (int, error) {
 // -----------------------------------------------------------------------
 
 func main() {
+	log.SetOutput(logSanitizer{os.Stderr})
+
 	// ---- CLI flags -------------------------------------------------------
 	port := flag.Int("port", 0, "TCP port to listen on (0 = random free port)")
 	rawOrigins := flag.String("origin", "", "Comma-separated list of allowed Origins, e.g. https://mytool.example.com")
@@ -5732,11 +5902,14 @@ func main() {
 	}
 
 	// ---- Validate flags --------------------------------------------------
+	originSet := false
+	flag.Visit(func(f *flag.Flag) { originSet = originSet || f.Name == "origin" })
 	start, err := validateFlags(startFlags{
 		port:          *port,
 		timeoutSec:    *timeoutSec,
 		maxMB:         *maxMB,
 		rawOrigins:    *rawOrigins,
+		originSet:     originSet,
 		allowAnyHost:  *allowAnyHost,
 		allowLocal:    allowLocal.values,
 		allowLocalSet: allowLocal.set,

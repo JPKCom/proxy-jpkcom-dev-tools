@@ -517,7 +517,9 @@ func TestDNS_ServerErrorMovesOn(t *testing.T) {
 	}
 	nx, other := newDNSStub(t), newDNSStub(t)
 	nx.rcode.Store(3)
-	_, err := lookupVia(t, newDNSResolver([]string{nx.addr, other.addr}, dnsServerWait))
+	r := newDNSResolver([]string{nx.addr, other.addr}, dnsServerWait)
+	_, _ = lookupVia(t, r)
+	_, err := lookupVia(t, r)
 	var de *net.DNSError
 	if !errors.As(err, &de) || !de.IsNotFound || other.udp.Load() != 0 {
 		t.Errorf("NXDOMAIN: %v, second server asked %d times; want not found, 0", err, other.udp.Load())
@@ -645,3 +647,160 @@ func TestParseDNSServers(t *testing.T) {
 		}
 	}
 }
+
+// -----------------------------------------------------------------------
+// Flags and banner warnings (F36, F41, F42, F43)
+// -----------------------------------------------------------------------
+
+func TestValidateFlags_TimeoutUpperBound(t *testing.T) {
+	base := startFlags{timeoutSec: 86400, maxMB: 50}
+	if _, err := validateFlags(base); err != nil {
+		t.Errorf("--timeout 86400: %v", err)
+	}
+	for _, n := range []int{86401, 3074457346, 9223372037} {
+		base.timeoutSec = n
+		if _, err := validateFlags(base); err == nil || !strings.Contains(err.Error(), "at most 86400") {
+			t.Errorf("--timeout %d: %v, want an error naming the limit", n, err)
+		}
+	}
+}
+
+func TestValidateFlags_EmptyOriginWarns(t *testing.T) {
+	for _, raw := range []string{"", ",", " , "} {
+		for _, set := range []bool{true, false} {
+			start, err := validateFlags(startFlags{timeoutSec: 30, rawOrigins: raw, originSet: set})
+			if err != nil || len(start.origins) != 0 {
+				t.Fatalf("--origin %q: %v, origins %q", raw, err, start.origins)
+			}
+			warned := len(start.warnings) == 1 && strings.Contains(start.warnings[0], "EVERY website")
+			if warned != set || len(start.warnings) > 1 {
+				t.Errorf("--origin %q, given %v: warnings %q", raw, set, start.warnings)
+			}
+		}
+	}
+}
+
+func TestOriginProblem(t *testing.T) {
+	for _, o := range []string{
+		"https://www.jpkc.com", "HTTPS://WWW.jpkc.com", "http://www.example.com", "http://localhost:3000",
+		"https://x.example:8443", "http://x.example:443", "https://x.example:80", "https://[::1]:8443", "http://[::1]",
+		"https://xn--mller-kva.example", "https://my_host.example", "http://intranet", "null", "NULL",
+		"chrome-extension://abcdefghijklmnop", "moz-extension://0a1b-2c", "tauri://localhost", "file://",
+	} {
+		if p := originProblem(o); p != "" {
+			t.Errorf("%q: %q, want no warning", o, p)
+		}
+	}
+	for o, hint := range map[string]string{
+		"https://www.jpkc.com/":        `write "https://www.jpkc.com"`,
+		"https://www.jpkc.com/tools/":  `write "https://www.jpkc.com"`,
+		"https://www.jpkc.com:443/":    `write "https://www.jpkc.com"`,
+		"https://x.example?y":          `write "https://x.example"`,
+		"https://x.example#y":          `write "https://x.example"`,
+		"https://www.jpkc.com:443":     `write "https://www.jpkc.com"`,
+		"http://x.example:80":          `write "http://x.example"`,
+		"https://[::1]:443":            `write "https://[::1]"`,
+		"www.jpkc.com":                 "scheme is missing",
+		"localhost:3000":               "scheme is missing",
+		"*":                            "leave --origin out",
+		"https://*.example.com":        "wildcards",
+		"https://x.example:":           "port",
+		"https://x.example:0":          "port",
+		"https://x.example:08443":      "port",
+		"https://x.example:99999":      "port",
+		"https://user@x.example":       "user name",
+		"https://müller.example":       "Punycode",
+		"https://":                     "not a valid origin",
+		"https:///x":                   "no path",
+		"https://a.example b.example":  "not a valid origin",
+		"\"https://www.jpkc.com\"":     "quotation marks",
+		"\u201ehttps://jpkc.com\u201c": "quotation marks",
+	} {
+		if p := originProblem(o); !strings.Contains(p, hint) {
+			t.Errorf("%q: %q, want a hint with %q", o, p, hint)
+		}
+	}
+}
+
+func TestRejectedOriginLog(t *testing.T) {
+	buf := captureLog(t)
+	cfg := newTestConfig() // allows https://test.example.com only
+	const evil = "https://rejected-log-test.example"
+	ask := func(method, path, origin string, h http.Handler) {
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("Origin", origin)
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	// What a browser really sends to a proxy with a mistyped --origin: /ping
+	// and preflights. Each path logs, all together one line.
+	proxy := proxyHandler(cfg, http.DefaultClient)
+	for i := 0; i < 50; i++ {
+		ask(http.MethodGet, "/ping", evil, pingHandler(cfg))
+		ask(http.MethodOptions, "/proxy", evil, proxy)
+		ask(http.MethodGet, "/proxy", evil, proxy)
+	}
+	if n := strings.Count(buf.String(), evil); n != 1 {
+		t.Errorf("%d lines for a repeated origin, want 1:\n%s", n, buf.String())
+	}
+	ask(http.MethodOptions, "/proxy", evil+"/preflight", proxy)
+	ask(http.MethodGet, "/proxy", evil+"/request", proxy)
+	ask(http.MethodGet, "/ping", "https://test.example.com", pingHandler(cfg))
+	ask(http.MethodGet, "/proxy", "https://test.example.com", proxy)
+	log := buf.String()
+	if !strings.Contains(log, "/preflight") || !strings.Contains(log, "/request") || strings.Contains(log, "test.example.com") {
+		t.Errorf("log:\n%s", log)
+	}
+
+	// Escaped, shortened, and bounded in number.
+	buf = captureLog(t)
+	var l originLog
+	l.note("https://x.example/\x1b[2J\u009b\nforged")
+	l.note("https://" + strings.Repeat("a", 5000))
+	for i := 0; i < 1000; i++ {
+		l.note(fmt.Sprintf("https://%d.example", i))
+	}
+	log = buf.String()
+	if strings.ContainsAny(log, "\x1b\u009b") || !strings.Contains(log, `\nforged`) {
+		t.Errorf("origin not escaped: %q", log)
+	}
+	if n := strings.Count(log, "\n"); n != maxRejectedOrigins+1 {
+		t.Errorf("%d lines, want %d and the closing one", n, maxRejectedOrigins)
+	}
+	if len(log) > 10000 || !strings.Contains(log, "(shortened)") {
+		t.Errorf("%d bytes of log", len(log))
+	}
+	if len(l.seen) > maxRejectedOrigins+1 {
+		t.Errorf("%d origins kept", len(l.seen))
+	}
+}
+
+// -----------------------------------------------------------------------
+// Log output (F19)
+// -----------------------------------------------------------------------
+
+func TestLogSanitizer(t *testing.T) {
+	for in, want := range map[string]string{
+		"2026/12/22 15:00:00 plain — ÄÖÜ 漢字 “q”\n": "2026/12/22 15:00:00 plain — ÄÖÜ 漢字 “q”\n",
+		"no newline":                   "no newline",
+		"":                             "",
+		"\n":                           "\n",
+		"a\nforged line\n":             `a\nforged line` + "\n",
+		"a\r\tb\x1b[2J\x07\x7f\n":      `a\r\tb\x1b[2J\a\x7f` + "\n",
+		"x\u009d52;c;QQ\u009c\u009b2J": `x\u009d52;c;QQ\u009c\u009b2J`,
+		"\u202etxt.exe\u2066\u200b":    `\u202etxt.exe\u2066\u200b`,
+		"raw \x9b2J \xff":              `raw \x9b2J \xff`,
+	} {
+		var out strings.Builder
+		n, err := logSanitizer{&out}.Write([]byte(in))
+		if n != len(in) || err != nil || out.String() != want {
+			t.Errorf("%q: wrote %q (%d, %v), want %q", in, out.String(), n, err, want)
+		}
+	}
+	if _, err := (logSanitizer{failingWriter{}}).Write([]byte("x\n")); err == nil {
+		t.Error("write error swallowed")
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("closed") }
